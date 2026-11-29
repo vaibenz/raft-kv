@@ -172,6 +172,12 @@ public final class KvServer implements AutoCloseable {
             reply(ex, 414, "key longer than " + MAX_KEY_BYTES + " bytes\n");
             return;
         }
+        if (repeated(ex, "X-Client-Id") || repeated(ex, "X-Request-Seq")) {
+            // Only the first of each was read, while a proxy or a log may go by the last, so the request would be
+            // deduplicated under an identity nobody can be sure of. Two different ids make the request ambiguous.
+            reply(ex, 400, "X-Client-Id and X-Request-Seq may each be sent once\n");
+            return;
+        }
         long clientId = header(ex, "X-Client-Id", 0);
         long seq = header(ex, "X-Request-Seq", 0);
         if (clientId != 0 && seq <= 0) {
@@ -344,6 +350,12 @@ public final class KvServer implements AutoCloseable {
         } catch (java.nio.charset.CharacterCodingException e) {
             return null;
         }
+    }
+
+    /** True if the header was sent more than once, either as two lines or as one comma separated line. */
+    private static boolean repeated(HttpExchange ex, String name) {
+        List<String> values = ex.getRequestHeaders().get(name);
+        return values != null && (values.size() > 1 || values.get(0).contains(","));
     }
 
     private static long header(HttpExchange ex, String name, long dflt) {

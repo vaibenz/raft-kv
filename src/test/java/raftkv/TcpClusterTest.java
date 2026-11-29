@@ -220,6 +220,14 @@ public class TcpClusterTest {
                     .header("X-Client-Id", "0").header("X-Request-Seq", "1")
                     .PUT(HttpRequest.BodyPublishers.ofString("c")).build();
             Check.equal(400, http.send(zeroId, HttpResponse.BodyHandlers.ofString()).statusCode(), "seq, client id 0");
+            // Each may be sent once: only the first of two was read, so "X-Client-Id: 5" then "X-Client-Id: 6" was
+            // deduplicated as client 5 while anything reading the last one saw client 6.
+            for (String twice : new String[] {"X-Client-Id: 90\r\nX-Client-Id: 91\r\nX-Request-Seq: 1\r\n",
+                    "X-Client-Id: 90, 91\r\nX-Request-Seq: 1\r\n", "X-Client-Id: 90\r\nX-Request-Seq: 1\r\nX-Request-Seq: 2\r\n"}) {
+                String reply = rawRequest(leaderPort, "PUT /kv/noseq HTTP/1.1\r\nHost: 127.0.0.1\r\n" + twice
+                        + "Content-Length: 1\r\nConnection: close\r\n\r\nd");
+                Check.isTrue(reply.startsWith("HTTP/1.1 400"), "repeated header refused: " + reply);
+            }
             Check.equal(404, call("GET", leaderPort, "/kv/noseq", null).statusCode(), "refused writes changed nothing");
 
             // Keys are decoded as URI paths: %20 is a space, but a plus sign stays a plus sign.
