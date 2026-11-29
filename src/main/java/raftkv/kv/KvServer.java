@@ -298,7 +298,14 @@ public final class KvServer implements AutoCloseable {
     /** The request body, or null if it is over {@link #MAX_VALUE_BYTES}. Never buffers more than the cap. */
     private static byte[] readValue(HttpExchange ex) throws IOException {
         String declared = ex.getRequestHeaders().getFirst("Content-Length");
-        long length = declared == null ? -1 : declared.length() > 18 ? Long.MAX_VALUE : Long.parseLong(declared);
+        // By value, not by digit count: a length with leading zeros ("0000000000000000000005", which the JDK server
+        // accepts) was taken as over the cap from its 22 digits alone, and a 5 byte value was answered 413.
+        long length;
+        try {
+            length = declared == null ? -1 : Long.parseLong(declared);
+        } catch (NumberFormatException e) {
+            length = Long.MAX_VALUE; // too many digits for a long: certainly over the cap
+        }
         try (InputStream in = ex.getRequestBody()) {
             if (length > MAX_VALUE_BYTES) { // over the cap before reading a byte
                 if (length <= MAX_VALUE_BYTES + MAX_DRAIN_BYTES) discard(in, length);

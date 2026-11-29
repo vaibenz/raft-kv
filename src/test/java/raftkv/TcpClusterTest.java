@@ -252,6 +252,11 @@ public class TcpClusterTest {
             for (int i = 0; i < 20; i++)
                 Check.equal(413, call("PUT", leaderPort, "/kv/big", atCap + "x").statusCode(), "value over the cap");
             Check.equal(atCap.length(), call("GET", leaderPort, "/kv/big", null).body().length(), "big value kept");
+            // A Content-Length is read by its value: 22 digits with leading zeros is still 5 bytes, not over the cap.
+            String padded = rawRequest(leaderPort, "PUT /kv/padded HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    + "Content-Length: 0000000000000000000005\r\nConnection: close\r\n\r\nhello");
+            Check.isTrue(padded.startsWith("HTTP/1.1 200"), "zero padded Content-Length: " + padded);
+            Check.equal("hello", call("GET", leaderPort, "/kv/padded", null).body(), "zero padded value stored");
             // Keys are capped too: the JDK server takes a path of a few hundred KB, and every key is copied into
             // the log, every replica's map and the in memory index of each LSM table that holds it.
             String longestKey = "k".repeat(KvServer.MAX_KEY_BYTES);
