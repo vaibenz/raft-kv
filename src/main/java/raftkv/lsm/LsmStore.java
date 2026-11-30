@@ -81,7 +81,14 @@ public final class LsmStore implements AutoCloseable {
     private Manifest manifest;
     private final List<List<SsTable>> levels = new ArrayList<>();
     private final List<byte[]> compactPointer = new ArrayList<>();
-    private final Map<Long, SsTable.Block> cache;
+    /**
+     * Decoded blocks by table and block number. A record rather than a packed long: table id * 1,000,000 + block
+     * made block 1,000,000 of one table the same key as block 0 of the next, so a read could be answered from the
+     * wrong table's block.
+     */
+    private record BlockKey(long table, int block) {}
+
+    private final Map<BlockKey, SsTable.Block> cache;
     private long appliedIndex, appliedTerm;
     private final Stats stats = new Stats();
 
@@ -92,7 +99,7 @@ public final class LsmStore implements AutoCloseable {
             private static final long serialVersionUID = 1L;
 
             @Override
-            protected boolean removeEldestEntry(Map.Entry<Long, SsTable.Block> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<BlockKey, SsTable.Block> eldest) {
                 return size() > options.cacheBlocks();
             }
         };
@@ -188,7 +195,7 @@ public final class LsmStore implements AutoCloseable {
     }
 
     private SsTable.Block block(SsTable t, int i) {
-        long cacheKey = t.meta.id() * 1_000_000L + i;
+        BlockKey cacheKey = new BlockKey(t.meta.id(), i);
         SsTable.Block b = cache.get(cacheKey);
         if (b != null) {
             stats.cacheHits++;
@@ -417,7 +424,7 @@ public final class LsmStore implements AutoCloseable {
     /** Called only after the manifest that drops the table is durable. */
     private void retire(SsTable t) {
         t.close();
-        cache.keySet().removeIf(k -> k / 1_000_000L == t.meta.id());
+        cache.keySet().removeIf(k -> k.table() == t.meta.id());
         disk.delete(t.meta.fileName());
     }
 

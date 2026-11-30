@@ -81,6 +81,27 @@ public class LsmStoreTest {
         reopened.close();
     }
 
+    /**
+     * The block cache keyed a block by table id * 1,000,000 + block number, so block 1,000,000 of table 1 and
+     * block 0 of table 2 shared a key, and a read of table 2 could be answered from table 1's block. One entry per
+     * block (a 1 byte block size) gets a table past a million blocks.
+     */
+    @Test
+    public void cachedBlocksOfDifferentTablesNeverCollide() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        int n = 1_000_001;
+        LsmStore.Options o = new LsmStore.Options(256 << 20, 1, 1L << 40, 100, 1L << 40, 10, 16);
+        try (LsmStore store = LsmStore.open(new RealDisk(dir), o)) {
+            for (int i = 0; i < n; i++) store.put(b(String.format("a%07d", i)), b("1"));
+            store.flush(); // table 1: one block per key, so a%1000000 is in block 1,000,000
+            store.put(b("b"), b("2"));
+            store.flush(); // table 2: b in block 0
+            Check.equal(2, store.tableCount(), "two tables, both in level 0");
+            Check.equal("1", s(store.get(b("a1000000"))), "last key of table 1");
+            Check.equal("2", s(store.get(b("b"))), "only key of table 2, read after table 1's last block");
+        }
+    }
+
     @Test
     public void tombstonesDisappearAtTheBottomLevel() throws IOException {
         Path dir = Files.createTempDirectory("lsm");
