@@ -155,6 +155,33 @@ public class TcpClusterTest {
     }
 
     @Test
+    public void aPeerThatStopsReadingCannotPinUnboundedMemory() throws Exception {
+        // b accepts the connection in the kernel but never reads, so once the socket buffers fill a's sender blocks
+        // and everything after waits in a's queue. The queue was bounded only by count: 10,000 frames of up to
+        // 4 MiB of commands each.
+        try (ServerSocket b = new ServerSocket(0)) {
+            Map<String, java.net.InetSocketAddress> addrs = Map.of(
+                    "a", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                    "b", new java.net.InetSocketAddress("127.0.0.1", b.getLocalPort()));
+            try (TcpTransport a = new TcpTransport("a", addrs.get("a"), addrs, m -> {})) {
+                byte[] command = new byte[1 << 20];
+                long sent = 0;
+                for (int i = 0; i < 200; i++) {
+                    var e = new raftkv.core.Message.AppendEntries(1, "a", i, 1,
+                            java.util.List.of(new raftkv.core.LogEntry(1, command)), 0, i);
+                    a.send("b", e);
+                    sent += command.length;
+                }
+                long queued = a.queuedBytes("b");
+                Check.isTrue(queued > 0, "frames are waiting for b");
+                Check.isTrue(queued <= TcpTransport.MAX_QUEUED_BYTES,
+                        queued + " bytes queued for b, over the " + TcpTransport.MAX_QUEUED_BYTES + " byte cap");
+                Check.isTrue(sent > TcpTransport.MAX_QUEUED_BYTES, "the test offered more than the cap");
+            }
+        }
+    }
+
+    @Test
     public void httpApiWithRedirectsFailoverAndRestart() throws Exception {
         Map<String, NodeAddress> cluster = new LinkedHashMap<>();
         for (int i = 1; i <= 3; i++) cluster.put("n" + i, new NodeAddress("127.0.0.1", freePort(), freePort()));

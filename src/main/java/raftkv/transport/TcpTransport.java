@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import raftkv.core.Message;
 
@@ -24,12 +25,16 @@ import raftkv.core.Message;
  * every frame that is already queued before flushing, so a burst of messages costs one system call. If a
  * peer is down, frames are dropped and the connection is retried later: Raft's retries make that safe.
  * A message that encodes to more than {@link #MAX_FRAME} bytes is dropped before it is queued: the peer
- * would refuse it by closing the connection, losing every frame queued behind it.
+ * would refuse it by closing the connection, losing every frame queued behind it. Each peer's queue is also held to
+ * {@link #MAX_QUEUED_BYTES}: a count alone let a peer that stopped reading pin 10,000 frames of up to 4 MiB of
+ * commands each, tens of gigabytes, in the sender's heap.
  * All threads are Java 21 virtual threads.
  */
 public final class TcpTransport implements Transport {
     public static final int MAX_FRAME = 64 << 20;
     private static final int QUEUE_CAPACITY = 10_000;
+    /** Most bytes of frames waiting for one peer. Two full size frames, so a snapshot is never refused for size alone. */
+    public static final long MAX_QUEUED_BYTES = 2L * MAX_FRAME;
 
     private final String selfId;
     private final Consumer<Message> inbound;
@@ -62,7 +67,13 @@ public final class TcpTransport implements Transport {
                     + " to " + to + ", over the " + MAX_FRAME + " byte frame limit");
             return;
         }
-        p.queue.offer(frame); // full queue: drop, Raft will retry
+        p.enqueue(frame); // full queue: drop, Raft will retry
+    }
+
+    /** Bytes of frames waiting to be written to a peer, for tests and monitoring. */
+    public long queuedBytes(String to) {
+        Peer p = peers.get(to);
+        return p == null ? 0 : p.queuedBytes.get();
     }
 
     private void acceptLoop() {
@@ -125,11 +136,24 @@ public final class TcpTransport implements Transport {
     private final class Peer {
         final InetSocketAddress address;
         final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+        final AtomicLong queuedBytes = new AtomicLong();
         volatile Socket socket;
         volatile Thread thread;
 
         Peer(InetSocketAddress address) {
             this.address = address;
+        }
+
+        /** Queues the frame unless the queue is full by count or by bytes. The bytes are reserved first. */
+        void enqueue(byte[] frame) {
+            if (queuedBytes.addAndGet(frame.length) > MAX_QUEUED_BYTES || !queue.offer(frame)) {
+                queuedBytes.addAndGet(-frame.length);
+            }
+        }
+
+        byte[] dequeued(byte[] frame) {
+            if (frame != null) queuedBytes.addAndGet(-frame.length);
+            return frame;
         }
 
         void sendLoop() {
@@ -138,7 +162,7 @@ public final class TcpTransport implements Transport {
             while (!closed) {
                 byte[] frame;
                 try {
-                    frame = queue.take();
+                    frame = dequeued(queue.take());
                 } catch (InterruptedException e) {
                     return;
                 }
@@ -147,7 +171,7 @@ public final class TcpTransport implements Transport {
                     out.writeInt(frame.length);
                     out.write(frame);
                     byte[] next;
-                    while ((next = queue.poll()) != null) { // batch whatever is already queued
+                    while ((next = dequeued(queue.poll())) != null) { // batch whatever is already queued
                         out.writeInt(next.length);
                         out.write(next);
                     }
@@ -156,7 +180,9 @@ public final class TcpTransport implements Transport {
                     closeQuietly(socket);
                     socket = null;
                     out = null;
-                    queue.clear(); // stale messages are useless after a reconnect
+                    while (dequeued(queue.poll()) != null) {
+                        // stale messages are useless after a reconnect
+                    }
                     sleep(100);
                 }
             }
