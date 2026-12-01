@@ -8,6 +8,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -156,6 +157,48 @@ public class TcpClusterTest {
             HttpResponse<String> r = call("GET", port, "/kv/k0", null);
             Check.equal(500, r.statusCode(), "a corrupt block is a server error");
             Check.isTrue(r.body().contains("corrupt"), "the body says why: " + r.body());
+        }
+    }
+
+    /**
+     * A length prefix claiming 64 MiB used to allocate 64 MiB before a byte of the frame arrived, so a few connections
+     * that sent only prefixes could exhaust the heap. The reader may only be handed buffers it can fill from what
+     * has actually arrived, and frames still come through whole, large or small, and a short one is refused.
+     */
+    @Test
+    public void aFrameLengthPrefixDoesNotAllocateBeforeTheBytesArrive() throws Exception {
+        int[] largestBuffer = {0};
+        java.util.function.Function<byte[], java.io.DataInputStream> stream = bytes ->
+                new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes) {
+                    @Override
+                    public synchronized int read(byte[] b, int off, int len) {
+                        largestBuffer[0] = Math.max(largestBuffer[0], b.length);
+                        return super.read(b, off, len);
+                    }
+                });
+        java.nio.ByteBuffer claim = java.nio.ByteBuffer.allocate(4 + 100).putInt(TcpTransport.MAX_FRAME);
+        try {
+            TcpTransport.readFrame(stream.apply(claim.array()));
+            throw new AssertionError("a frame cut short was accepted");
+        } catch (java.io.EOFException expected) {
+            // refused
+        }
+        Check.isTrue(largestBuffer[0] <= 1 << 20, "a 64 MiB claim with 100 bytes behind it was given a "
+                + largestBuffer[0] + " byte buffer");
+
+        for (int len : new int[] {1, 1000, 1 << 20, (1 << 20) + 1, 3 << 20}) {
+            byte[] body = new byte[len];
+            new java.util.Random(len).nextBytes(body);
+            byte[] wire = java.nio.ByteBuffer.allocate(4 + len).putInt(len).put(body).array();
+            Check.isTrue(Arrays.equals(body, TcpTransport.readFrame(stream.apply(wire))), "a " + len + " byte frame");
+        }
+        for (int bad : new int[] {0, -1, TcpTransport.MAX_FRAME + 1}) {
+            try {
+                TcpTransport.readFrame(stream.apply(java.nio.ByteBuffer.allocate(4).putInt(bad).array()));
+                throw new AssertionError("frame length " + bad + " was accepted");
+            } catch (java.io.IOException expected) {
+                // refused
+            }
         }
     }
 

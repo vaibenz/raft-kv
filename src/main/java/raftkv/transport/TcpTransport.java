@@ -4,6 +4,7 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -27,7 +28,8 @@ import raftkv.core.Message;
  * A message that encodes to more than {@link #MAX_FRAME} bytes is dropped before it is queued: the peer
  * would refuse it by closing the connection, losing every frame queued behind it. Each peer's queue is also held to
  * {@link #MAX_QUEUED_BYTES}: a count alone let a peer that stopped reading pin 10,000 frames of up to 4 MiB of
- * commands each, tens of gigabytes, in the sender's heap.
+ * commands each, tens of gigabytes, in the sender's heap. On the receiving side a frame's length prefix is not
+ * trusted with memory: see {@link #readFrame}.
  * All threads are Java 21 virtual threads.
  */
 public final class TcpTransport implements Transport {
@@ -35,6 +37,8 @@ public final class TcpTransport implements Transport {
     private static final int QUEUE_CAPACITY = 10_000;
     /** Most bytes of frames waiting for one peer. Two full size frames, so a snapshot is never refused for size alone. */
     public static final long MAX_QUEUED_BYTES = 2L * MAX_FRAME;
+    /** Frames up to this size are read into an array allocated from the length prefix; a larger one grows as it arrives. */
+    static final int EAGER_FRAME_BYTES = 1 << 20;
 
     private final String selfId;
     private final Consumer<Message> inbound;
@@ -91,18 +95,32 @@ public final class TcpTransport implements Transport {
 
     private void readLoop(Socket s) {
         try (s; DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()))) {
-            while (!closed) {
-                int len = in.readInt();
-                if (len <= 0 || len > MAX_FRAME) return;
-                byte[] frame = new byte[len];
-                in.readFully(frame);
-                inbound.accept(Codec.decode(frame));
-            }
+            while (!closed) inbound.accept(Codec.decode(readFrame(in)));
         } catch (IOException | RuntimeException e) {
             // connection dropped or garbage received: close it, the peer will reconnect
         } finally {
             inboundSockets.remove(s);
         }
+    }
+
+    /**
+     * Reads one length prefixed frame. The prefix is only a claim until the bytes arrive, and anyone who can reach
+     * the Raft port can make it: allocating the claimed size up front let a hundred connections that each sent "64
+     * MiB follows" and then nothing pin 6.4 GB of heap and take the node down. So a frame over
+     * {@link #EAGER_FRAME_BYTES} is read in pieces and memory grows only with what the sender has really sent.
+     * Throws on a length outside 1..{@link #MAX_FRAME} and on a stream that ends mid frame.
+     */
+    public static byte[] readFrame(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len <= 0 || len > MAX_FRAME) throw new IOException("bad frame length " + len);
+        if (len <= EAGER_FRAME_BYTES) {
+            byte[] frame = new byte[len];
+            in.readFully(frame);
+            return frame;
+        }
+        byte[] frame = in.readNBytes(len);
+        if (frame.length != len) throw new EOFException("frame of " + len + " bytes ended after " + frame.length);
+        return frame;
     }
 
     @Override
