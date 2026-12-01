@@ -37,7 +37,7 @@ import raftkv.transport.TcpTransport;
  *
  * Each cluster entry is {@code id=host:raftPort:httpPort}. {@code --engine lsm} (the default) keeps the data in
  * the LSM tree under {@code data/sm}; {@code --engine memory} keeps it in a hash map and snapshots it whole. API:
- * {@code GET|PUT|DELETE /kv/{key}} and {@code GET /status}. Requests sent to a follower are redirected
+ * {@code GET|HEAD|PUT|DELETE /kv/{key}} and {@code GET|HEAD /status}; HEAD answers like GET without the body. Requests sent to a follower are redirected
  * (HTTP 307) to the leader. Optional headers {@code X-Client-Id} and {@code X-Request-Seq} make retried
  * writes exactly once (a client id without a positive sequence number gets 400); a write older than the client's latest applied one gets 409. Values are capped at {@link #MAX_VALUE_BYTES}; a larger PUT gets 413. Keys are capped at {@link #MAX_KEY_BYTES}; a longer one gets 414.
  */
@@ -193,7 +193,7 @@ public final class KvServer implements AutoCloseable {
             return;
         }
         switch (ex.getRequestMethod()) {
-            case "GET" -> {
+            case "GET", "HEAD" -> { // HEAD: the same status and Content-Length, no body (see reply)
                 await(node.readBarrier(), 3);
                 byte[] v = kv.get(key);
                 if (v == null) reply(ex, 404, "not found\n");
@@ -219,7 +219,7 @@ public final class KvServer implements AutoCloseable {
                 reply(ex, deleted ? 200 : 404, deleted ? "deleted\n" : "not found\n");
             }
             default -> {
-                ex.getResponseHeaders().set("Allow", "GET, PUT, DELETE");
+                ex.getResponseHeaders().set("Allow", "GET, HEAD, PUT, DELETE");
                 reply(ex, 405, "method not allowed\n");
             }
         }
@@ -234,7 +234,7 @@ public final class KvServer implements AutoCloseable {
     }
 
     /**
-     * {@code GET /status} only. The JDK server hands a context every path that starts with its name, so
+     * {@code GET /status} (and HEAD) only. The JDK server hands a context every path that starts with its name, so
      * "/statusx" and "/status/anything" used to be answered as /status, and so did a PUT or DELETE: a client that
      * mistyped "/status" for "/kv/status" was told 200 with the node's JSON instead of being told it wrote nothing.
      */
@@ -244,8 +244,8 @@ public final class KvServer implements AutoCloseable {
                 reply(ex, 404, "not found\n");
                 return;
             }
-            if (!ex.getRequestMethod().equals("GET")) {
-                ex.getResponseHeaders().set("Allow", "GET");
+            if (!ex.getRequestMethod().equals("GET") && !ex.getRequestMethod().equals("HEAD")) {
+                ex.getResponseHeaders().set("Allow", "GET, HEAD");
                 reply(ex, 405, "method not allowed\n");
                 return;
             }
@@ -374,7 +374,16 @@ public final class KvServer implements AutoCloseable {
         reply(ex, status, body.getBytes(StandardCharsets.UTF_8));
     }
 
+    /**
+     * A HEAD exchange gets the headers GET would get, Content-Length included, and no body (RFC 9110 section 9.3.2).
+     * The JDK server must be given -1 for HEAD, or it logs a warning and drops the length, so the header is set here.
+     */
     private static void reply(HttpExchange ex, int status, byte[] body) throws IOException {
+        if (ex.getRequestMethod().equals("HEAD")) {
+            if (body.length > 0) ex.getResponseHeaders().set("Content-Length", Integer.toString(body.length));
+            ex.sendResponseHeaders(status, -1);
+            return;
+        }
         ex.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
         try (OutputStream out = ex.getResponseBody()) {
             out.write(body);

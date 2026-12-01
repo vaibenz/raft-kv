@@ -101,6 +101,37 @@ public class TcpClusterTest {
         return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    /**
+     * HEAD is GET without the body (RFC 9110 section 9.3.2), which every general purpose server must support. It used
+     * to fall through to the 405, so a client or load balancer checking whether a key exists was told HEAD is not
+     * allowed, and the JDK server logged a warning for each one because a body length was given on a HEAD exchange.
+     */
+    @Test
+    public void headIsAnsweredLikeGetWithoutTheBody() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-head");
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            Check.equal(200, call("PUT", port, "/kv/greeting", "hello").statusCode(), "put");
+
+            HttpResponse<String> r = call("HEAD", port, "/kv/greeting", null);
+            Check.equal(200, r.statusCode(), "HEAD of a present key");
+            Check.equal("5", r.headers().firstValue("Content-Length").orElse(""), "the length GET would send");
+            Check.equal("", r.body(), "no body");
+            r = call("HEAD", port, "/kv/absent", null);
+            Check.equal(404, r.statusCode(), "HEAD of an absent key");
+            Check.equal("", r.body(), "no body on the 404 either");
+            Check.equal(200, call("HEAD", port, "/status", null).statusCode(), "HEAD /status");
+            Check.equal("hello", call("GET", port, "/kv/greeting", null).body(), "GET still sends the value");
+
+            r = call("PATCH", port, "/kv/greeting", "x");
+            Check.equal(405, r.statusCode(), "PATCH");
+            Check.equal("GET, HEAD, PUT, DELETE", r.headers().firstValue("Allow").orElse(""), "Allow names HEAD");
+        }
+    }
+
     /** A read that throws (here, a corrupt LSM block) used to close the connection without a response. */
     @Test
     public void aFailedReadIsAnswered500NotADroppedConnection() throws Exception {
@@ -301,7 +332,7 @@ public class TcpClusterTest {
             // Only GET /status itself: the context used to answer any method and any path that began with it.
             r = call("PUT", followerPort, "/status", "x");
             Check.equal(405, r.statusCode(), "PUT /status");
-            Check.equal("GET", r.headers().firstValue("Allow").orElse(""), "Allow on /status");
+            Check.equal("GET, HEAD", r.headers().firstValue("Allow").orElse(""), "Allow on /status");
             Check.equal(405, call("DELETE", followerPort, "/status", null).statusCode(), "DELETE /status");
             Check.equal(404, call("GET", followerPort, "/statusx", null).statusCode(), "GET /statusx");
             Check.equal(404, call("GET", followerPort, "/status/n1", null).statusCode(), "GET /status/n1");

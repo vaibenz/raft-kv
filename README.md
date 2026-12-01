@@ -37,7 +37,7 @@ I wanted to understand Raft well enough to break it on purpose. Getting a cluste
 
 ```
             clients (HTTP)
-                 │  GET / PUT / DELETE /kv/{key}         followers answer 307 → leader
+                 │  GET / HEAD / PUT / DELETE /kv/{key}  followers answer 307 → leader
                  ▼
    ┌────────────────────────────────┐   AppendEntries, RequestVote,     ┌──────────────┐
    │ KvServer (leader)              │   InstallSnapshot over TCP        │ follower n2  │
