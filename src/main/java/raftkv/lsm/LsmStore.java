@@ -43,16 +43,25 @@ public final class LsmStore implements AutoCloseable {
          * Refuses sizes that cannot work, when the options are built rather than on the first flush. An l0Trigger
          * of 0 made every flush try to compact an empty level 0 and fail with an IndexOutOfBoundsException, and a
          * levelBaseBytes of 0 counted every level as over its limit, so a flush pushed tables down a new level
-         * forever and never returned.
+         * forever and never returned. bitsPerKey is capped at {@link #MAX_BITS_PER_KEY}: the bloom filter is one
+         * long[] sized from keys times bits per key, so 2^30 bits per key overflowed it on a flush of a few hundred
+         * keys and the flush died with a NegativeArraySizeException, while far smaller values asked for gigabytes.
          */
         public Options {
             if (memtableBytes < 1 || blockBytes < 1 || tableBytes < 1 || l0Trigger < 1 || levelBaseBytes < 1
-                    || bitsPerKey < 1 || cacheBlocks < 0) {
+                    || bitsPerKey < 1 || bitsPerKey > MAX_BITS_PER_KEY || cacheBlocks < 0) {
                 throw new IllegalArgumentException("bad LSM options " + memtableBytes + "/" + blockBytes + "/"
                         + tableBytes + "/" + l0Trigger + "/" + levelBaseBytes + "/" + bitsPerKey + "/" + cacheBlocks
-                        + ": sizes, l0Trigger and bitsPerKey must be at least 1, cacheBlocks at least 0");
+                        + ": sizes and l0Trigger must be at least 1, bitsPerKey 1 to " + MAX_BITS_PER_KEY
+                        + ", cacheBlocks at least 0");
             }
         }
+
+        /**
+         * Most bloom bits per key worth having. The filter uses at most 30 hash functions, and at 64 bits per key
+         * its false positive rate is already about 10^-13; more bits only cost memory.
+         */
+        public static final int MAX_BITS_PER_KEY = 64;
 
         public static Options defaults() {
             return new Options(4 << 20, 4096, 2L << 20, 4, 8L << 20, 10, 2048);

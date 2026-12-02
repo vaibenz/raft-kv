@@ -220,7 +220,9 @@ public class LsmStoreTest {
         int[][] bad = {{0, 256, 4096, 3, 12_288, 10, 32}, {2048, 0, 4096, 3, 12_288, 10, 32},
                 {2048, 256, 0, 3, 12_288, 10, 32}, {2048, 256, 4096, 0, 12_288, 10, 32},
                 {2048, 256, 4096, -1, 12_288, 10, 32}, {2048, 256, 4096, 3, 0, 10, 32},
-                {2048, 256, 4096, 3, 12_288, 0, 32}, {2048, 256, 4096, 3, 12_288, 10, -1}};
+                {2048, 256, 4096, 3, 12_288, 0, 32}, {2048, 256, 4096, 3, 12_288, 10, -1},
+                {2048, 256, 4096, 3, 12_288, LsmStore.Options.MAX_BITS_PER_KEY + 1, 32},
+                {2048, 256, 4096, 3, 12_288, 1 << 30, 32}};
         for (int[] o : bad) {
             try {
                 new LsmStore.Options(o[0], o[1], o[2], o[3], o[4], o[5], o[6]);
@@ -230,6 +232,23 @@ public class LsmStoreTest {
             }
         }
         new LsmStore.Options(1, 1, 1, 1, 1, 1, 0); // the smallest values that still work
+    }
+
+    /** The largest bitsPerKey allowed still flushes, compacts and finds every key. 1 << 30 used to fail the flush. */
+    @Test
+    public void theMostBloomBitsPerKeyStillWork() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        LsmStore.Options o = new LsmStore.Options(2048, 256, 4096, 3, 12_288, LsmStore.Options.MAX_BITS_PER_KEY, 32);
+        LsmStore store = LsmStore.open(new RealDisk(dir), o);
+        for (int i = 0; i < 2000; i++) {
+            store.put(b("k" + i), b("v" + i));
+            if (store.shouldFlush()) store.flush();
+        }
+        store.flush();
+        Check.isTrue(store.stats().compactions > 0, "compacted");
+        for (int i = 0; i < 2000; i++) Check.equal("v" + i, new String(store.get(b("k" + i)), StandardCharsets.UTF_8), "k" + i);
+        Check.equal(null, store.get(b("absent")), "absent key");
+        store.close();
     }
 
     @Test
