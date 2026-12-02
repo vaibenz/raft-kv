@@ -30,7 +30,8 @@ public class TcpClusterTest {
     private static String rawRequest(int port, String request) throws IOException {
         try (java.net.Socket s = new java.net.Socket("127.0.0.1", port)) {
             s.setSoTimeout(5000);
-            s.getOutputStream().write(request.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            // One byte per char, so a test can send raw bytes from 0x80 up the way curl sends an unescaped "é".
+            s.getOutputStream().write(request.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
             String all = new String(s.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1);
             int end = all.indexOf("\r\n\r\n");
             return end < 0 ? all : all.substring(0, end + 2);
@@ -345,6 +346,17 @@ public class TcpClusterTest {
             Check.equal(null, servers.get(leader).store().get("\uFFFD"), "nothing stored under U+FFFD");
             Check.equal(200, call("PUT", leaderPort, "/kv/caf%C3%A9", "e9").statusCode(), "put a real UTF-8 key");
             Check.equal("e9", new String(servers.get(leader).store().get("caf\u00e9")), "decoded UTF-8 key");
+            // The same key sent unescaped, as curl sends it: the bytes C3 A9 must name "café", not "cafÃ©".
+            String raw = rawRequest(leaderPort, "GET /kv/caf\u00c3\u00a9 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            Check.isTrue(raw.startsWith("HTTP/1.1 200"), "unescaped UTF-8 key finds the escaped one: " + raw);
+            raw = rawRequest(leaderPort, "PUT /kv/na\u00c3\u00afve HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n"
+                    + "Connection: close\r\n\r\nef");
+            Check.isTrue(raw.startsWith("HTTP/1.1 200"), "put an unescaped UTF-8 key: " + raw);
+            Check.equal("ef", new String(servers.get(leader).store().get("na\u00efve")), "unescaped key stored as UTF-8");
+            Check.equal(null, servers.get(leader).store().get("na\u00c3\u00afve"), "nothing under the double encoded key");
+            // A lone raw byte that is not UTF-8 (a Latin-1 client's "é") is refused like %E9.
+            raw = rawRequest(leaderPort, "GET /kv/caf\u00e9 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            Check.isTrue(raw.startsWith("HTTP/1.1 400"), "raw Latin-1 byte refused: " + raw);
 
             // Values are capped, so one request cannot put an unbounded entry in the replicated log.
             String atCap = "x".repeat(KvServer.MAX_VALUE_BYTES);

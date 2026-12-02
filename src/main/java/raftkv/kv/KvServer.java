@@ -332,6 +332,11 @@ public final class KvServer implements AutoCloseable {
      * Percent decodes a raw URI path as UTF-8, or returns null if the bytes are not valid UTF-8. URI.getPath()
      * turns every malformed sequence into U+FFFD, so "/kv/%FF" and "/kv/%FE" would both be stored under the
      * key "\uFFFD" and overwrite each other.
+     *
+     * <p>The JDK server reads the request line one byte per char, so a client that sends "café" unescaped (curl
+     * does) hands us the chars U+00C3 U+00A9 for the bytes C3 A9. Those chars are the bytes, and go in as they are:
+     * encoding them to UTF-8 again stored the key "cafÃ©", which a GET of /kv/caf%C3%A9 could never find. A char
+     * above U+00FF cannot have come off the wire.
      */
     static String decodePath(String raw) {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(raw.length());
@@ -344,9 +349,8 @@ public final class KvServer implements AutoCloseable {
                 bytes.write(hi << 4 | lo);
                 i += 2;
             } else {
-                int end = Character.isHighSurrogate(c) && i + 1 < raw.length() ? i + 2 : i + 1;
-                bytes.writeBytes(raw.substring(i, end).getBytes(StandardCharsets.UTF_8));
-                i = end - 1;
+                if (c > 0xff) return null;
+                bytes.write(c);
             }
         }
         try {
