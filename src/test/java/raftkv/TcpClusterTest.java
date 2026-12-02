@@ -65,6 +65,60 @@ public class TcpClusterTest {
         }
     }
 
+    /** Files under dir this process holds open, read from /proc on Linux; -1 where that is not available. */
+    private static long openFilesUnder(Path dir) throws IOException {
+        Path fds = Path.of("/proc/self/fd");
+        if (!Files.isDirectory(fds)) return -1;
+        long n = 0;
+        try (var list = Files.list(fds)) {
+            for (Path fd : (Iterable<Path>) list::iterator) {
+                try {
+                    if (Files.readSymbolicLink(fd).startsWith(dir)) n++;
+                } catch (IOException gone) {
+                    // closed while we listed
+                }
+            }
+        }
+        return n;
+    }
+
+    /**
+     * A bad id or engine is refused before the data directory is touched, and a node whose HTTP port is taken
+     * closes the Raft log and LSM tables it had opened, so the same directory can be opened again once it is free.
+     */
+    @Test
+    public void aServerThatCannotStartLeavesNothingOpen() throws Exception {
+        Path base = Files.createTempDirectory("raftkv-start").toRealPath();
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        for (String[] bad : new String[][] {{"n9", "lsm"}, {"n1", "rocksdb"}}) {
+            try {
+                new KvServer(bad[0], cluster, base.resolve("d"), RaftConfig.defaults(), bad[1]).close();
+                throw new AssertionError("accepted id " + bad[0] + " engine " + bad[1]);
+            } catch (IllegalArgumentException expected) {
+                Check.isTrue(!Files.exists(base.resolve("d")), "nothing created for id " + bad[0] + " engine " + bad[1]);
+            }
+        }
+        Path dir = base.resolve("n1");
+        try (KvServer first = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            first.start();
+            Check.eventually(() -> first.node().status().role() == RaftNode.Role.LEADER, 5000, "single node leader");
+            Check.equal(200, call("PUT", cluster.get("n1").httpPort(), "/kv/x", "1").statusCode(), "put");
+        }
+        long before = openFilesUnder(dir);
+        try (ServerSocket taken = new ServerSocket(cluster.get("n1").httpPort())) {
+            Check.isTrue(taken.isBound(), "port taken");
+            new KvServer("n1", cluster, dir, RaftConfig.defaults()).close();
+            throw new AssertionError("started on a taken HTTP port");
+        } catch (java.net.BindException expected) {
+            // refused
+        }
+        if (before >= 0) Check.equal(before, openFilesUnder(dir), "files still open after the failed start");
+        try (KvServer again = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            again.start();
+            Check.eventually(() -> again.store().get("x") != null, 5000, "data back after the failed start");
+        }
+    }
+
     @Test
     public void refusesUnknownOrIncompleteOptions() {
         Map<String, String> ok = KvServer.parseOptions(new String[] {"--id", "n1", "--cluster", "n1=a:1:2", "--data", "d"});

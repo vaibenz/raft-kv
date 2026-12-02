@@ -73,34 +73,46 @@ public final class KvServer implements AutoCloseable {
             throws IOException {
         this.id = id;
         this.cluster = cluster;
-        this.storage = new FileStorage(dataDir.resolve("raft"));
-        switch (engine) {
-            case "lsm" -> {
-                LsmStateMachine lsm = new LsmStateMachine(new RealDisk(dataDir.resolve("sm")), LsmStore.Options.defaults());
-                kv = lsm;
-                machine = lsm;
-            }
-            case "memory" -> {
-                KvStateMachine mem = new KvStateMachine();
-                kv = mem;
-                machine = mem;
-            }
-            default -> throw new IllegalArgumentException("unknown engine " + engine + " (use lsm or memory)");
-        }
+        // Refused before anything is opened: these checks used to run after the Raft log had been created under
+        // dataDir, so a mistyped id or engine left a stray data directory behind, with its files still open.
         NodeAddress self = cluster.get(id);
         if (self == null) throw new IllegalArgumentException("node " + id + " is not in the cluster list");
-        Map<String, InetSocketAddress> raftAddrs = new LinkedHashMap<>();
-        cluster.forEach((nid, a) -> raftAddrs.put(nid, new InetSocketAddress(a.host(), a.raftPort())));
-        List<String> peers = new ArrayList<>(cluster.keySet());
-        peers.remove(id);
-        this.node = new RaftNode(id, peers, storage, machine, config, Listener.NONE, (nid, inbound) -> {
+        if (!engine.equals("lsm") && !engine.equals("memory"))
+            throw new IllegalArgumentException("unknown engine " + engine + " (use lsm or memory)");
+        this.storage = new FileStorage(dataDir.resolve("raft"));
+        if (engine.equals("lsm")) {
+            LsmStateMachine lsm;
             try {
-                return new TcpTransport(nid, new InetSocketAddress(self.raftPort()), raftAddrs, inbound);
-            } catch (IOException e) {
-                throw new IllegalStateException("cannot bind Raft port " + self.raftPort(), e);
+                lsm = new LsmStateMachine(new RealDisk(dataDir.resolve("sm")), LsmStore.Options.defaults());
+            } catch (IOException | RuntimeException e) {
+                storage.close();
+                throw e;
             }
-        });
-        this.http = HttpServer.create(new InetSocketAddress(self.httpPort()), 128);
+            kv = lsm;
+            machine = lsm;
+        } else {
+            KvStateMachine mem = new KvStateMachine();
+            kv = mem;
+            machine = mem;
+        }
+        try {
+            Map<String, InetSocketAddress> raftAddrs = new LinkedHashMap<>();
+            cluster.forEach((nid, a) -> raftAddrs.put(nid, new InetSocketAddress(a.host(), a.raftPort())));
+            List<String> peers = new ArrayList<>(cluster.keySet());
+            peers.remove(id);
+            this.node = new RaftNode(id, peers, storage, machine, config, Listener.NONE, (nid, inbound) -> {
+                try {
+                    return new TcpTransport(nid, new InetSocketAddress(self.raftPort()), raftAddrs, inbound);
+                } catch (IOException e) {
+                    throw new IllegalStateException("cannot bind Raft port " + self.raftPort(), e);
+                }
+            });
+            this.http = HttpServer.create(new InetSocketAddress(self.httpPort()), 128);
+        } catch (IOException | RuntimeException e) {
+            // Such as the HTTP port being taken: close what is open, so the caller can retry on this data directory.
+            closeStores();
+            throw e;
+        }
         http.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         http.createContext("/kv/", this::handleKv);
         http.createContext("/status", this::handleStatus);
@@ -123,6 +135,10 @@ public final class KvServer implements AutoCloseable {
     public void close() {
         http.stop(0);
         node.stop();
+        closeStores();
+    }
+
+    private void closeStores() {
         storage.close();
         if (machine instanceof AutoCloseable c) {
             try {
