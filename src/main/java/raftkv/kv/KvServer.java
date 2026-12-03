@@ -95,6 +95,17 @@ public final class KvServer implements AutoCloseable {
             kv = mem;
             machine = mem;
         }
+        // The LSM engine is its own snapshot: once the Raft log is compacted, the snapshot file keeps no image and the
+        // data before that point lives only in data/sm. Opened with --engine memory, or with data/sm gone, the node
+        // used to restore that empty image as the whole state, come up with every key before the snapshot missing
+        // and serve the loss as answers. Refused here, with nothing deleted, so the right engine can still open it.
+        if (storage.snapshotIndex() > machine.durableIndex() && storage.snapshotData().length == 0) {
+            long snap = storage.snapshotIndex();
+            closeStores();
+            throw new IOException("the Raft log in " + dataDir.resolve("raft") + " was compacted up to index " + snap
+                    + " into LSM tables that are not here (started with --engine " + engine
+                    + ", or " + dataDir.resolve("sm") + " was removed): refusing to start without that data");
+        }
         try {
             Map<String, InetSocketAddress> raftAddrs = new LinkedHashMap<>();
             cluster.forEach((nid, a) -> raftAddrs.put(nid, new InetSocketAddress(a.host(), a.raftPort())));

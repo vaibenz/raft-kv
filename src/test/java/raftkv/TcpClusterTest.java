@@ -119,6 +119,45 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * Once the LSM engine's log is compacted, the snapshot keeps no image: the data before it is in data/sm only.
+     * Reopening with --engine memory, or after data/sm is lost, used to start with those keys silently gone.
+     */
+    @Test
+    public void refusesALogCompactedIntoLsmTablesThatAreNotThere() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-engine").toRealPath();
+        RaftConfig compactOften = new RaftConfig(150, 300, 50, 512, 5);
+        try (KvServer s = new KvServer("n1", cluster, dir, compactOften, "lsm")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            for (int i = 0; i < 12; i++) Check.equal(200, call("PUT", port, "/kv/k" + i, "v" + i).statusCode(), "put k" + i);
+            Check.eventually(() -> s.node().status().snapshotIndex() > 0, 5000, "log compacted");
+        }
+        long before = openFilesUnder(dir);
+        try {
+            new KvServer("n1", cluster, dir, compactOften, "memory").close();
+            throw new AssertionError("started the memory engine on a log compacted into LSM tables");
+        } catch (IOException expected) {
+            Check.isTrue(expected.getMessage().contains("compacted"), "says why: " + expected.getMessage());
+        }
+        if (before >= 0) Check.equal(before, openFilesUnder(dir), "files left open by the refused start");
+        try (KvServer s = new KvServer("n1", cluster, dir, compactOften, "lsm")) { // the right engine still works
+            s.start();
+            Check.eventually(() -> s.store().get("k0") != null && s.store().get("k11") != null, 5000, "data intact");
+        }
+        try (var files = Files.walk(dir.resolve("sm"))) {
+            for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) Files.delete(p);
+        }
+        try {
+            new KvServer("n1", cluster, dir, compactOften, "lsm").close();
+            throw new AssertionError("started the LSM engine with its tables gone");
+        } catch (IOException expected) {
+            Check.isTrue(expected.getMessage().contains("compacted"), "says why: " + expected.getMessage());
+        }
+    }
+
     @Test
     public void refusesUnknownOrIncompleteOptions() {
         Map<String, String> ok = KvServer.parseOptions(new String[] {"--id", "n1", "--cluster", "n1=a:1:2", "--data", "d"});
