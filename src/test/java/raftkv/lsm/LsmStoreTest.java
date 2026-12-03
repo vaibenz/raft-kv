@@ -193,6 +193,42 @@ public class LsmStoreTest {
     }
 
     /**
+     * A manifest with a good checksum can still name a table set the store cannot use: an id the next flush would
+     * reuse (truncating that live table), a negative level, or two tables overlapping in a sorted level, where a
+     * lookup's binary search finds only one of them. Each is refused when the manifest is loaded.
+     */
+    @Test
+    public void manifestWithAnUnusableTableSetIsRefused() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        RealDisk disk = new RealDisk(dir);
+        SsTable.Meta l0a = new SsTable.Meta(1, 0, 100, b("a"), b("m"), 10);
+        SsTable.Meta l0b = new SsTable.Meta(2, 0, 100, b("c"), b("z"), 10); // level 0 tables may overlap
+        SsTable.Meta l1a = new SsTable.Meta(3, 1, 100, b("a"), b("f"), 10);
+        SsTable.Meta l1b = new SsTable.Meta(4, 1, 100, b("g"), b("z"), 10);
+        new Manifest(9, 1, 5, List.of(l0a, l0b, l1b, l1a)).save(disk);
+        Check.equal(4, Manifest.load(disk).tables().size(), "a usable table set loads");
+
+        List<List<SsTable.Meta>> bad = List.of(
+                List.of(l0a, new SsTable.Meta(5, 1, 100, b("a"), b("b"), 1)), // id 5 is the next one handed out
+                List.of(l0a, new SsTable.Meta(1, 1, 100, b("x"), b("y"), 1)), // the same id twice
+                List.of(new SsTable.Meta(0, 0, 100, b("a"), b("b"), 1)), // ids start at 1
+                List.of(new SsTable.Meta(1, -1, 100, b("a"), b("b"), 1)),
+                List.of(new SsTable.Meta(1, Manifest.MAX_LEVEL + 1, 100, b("a"), b("b"), 1)),
+                List.of(new SsTable.Meta(1, 2, 100, b("z"), b("a"), 1)), // smallest above largest
+                List.of(l1a, new SsTable.Meta(4, 1, 100, b("f"), b("z"), 10)), // shares the key f with l1a
+                List.of(l1b, new SsTable.Meta(3, 1, 100, b("a"), b("h"), 10))); // overlaps l1b, listed after it
+        for (List<SsTable.Meta> tables : bad) {
+            new Manifest(9, 1, 5, tables).save(disk);
+            try {
+                Manifest.load(disk);
+                throw new AssertionError("accepted the table set " + tables);
+            } catch (IOException expected) {
+                Check.isTrue(expected.getMessage().startsWith("manifest "), "says what is wrong: " + expected.getMessage());
+            }
+        }
+    }
+
+    /**
      * The memtable's size must be what it holds, not how many writes it has seen. Rewriting a few keys (as every
      * client's session key is rewritten on each of its commands) used to count every write, so a 2 KB memtable
      * holding three small keys asked to be flushed after a few dozen writes.

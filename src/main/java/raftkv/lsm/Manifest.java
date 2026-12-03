@@ -66,9 +66,43 @@ record Manifest(long appliedIndex, long appliedTerm, long nextFileId, List<SsTab
                 tables.add(new SsTable.Meta(id, level, size, smallest, largest, b.getLong()));
             }
             if (b.hasRemaining()) throw new IOException("trailing bytes in manifest");
+            checkTables(next, tables);
             return new Manifest(index, term, next, List.copyOf(tables));
         } catch (BufferUnderflowException | NegativeArraySizeException e) {
             throw new IOException("truncated manifest", e);
+        }
+    }
+
+    /** Deepest level a manifest may name. Level limits grow tenfold per level, so real stores stay far above this. */
+    static final int MAX_LEVEL = 32;
+
+    /**
+     * The checksum only proves the manifest is the one that was written, not that the table set in it can work, and
+     * every read and write trusts that set. Refused here, a bad one names what is wrong; accepted, a table id at or past
+     * nextFileId had the next flush truncate that live table in place, a negative level escaped open as an
+     * IndexOutOfBoundsException with the tables before it left open, and two overlapping tables in one level of 1 or
+     * deeper made a lookup's binary search pick one of them and miss keys held only by the other.
+     */
+    private static void checkTables(long next, List<SsTable.Meta> tables) throws IOException {
+        java.util.Set<Long> ids = new java.util.HashSet<>();
+        java.util.Map<Integer, List<SsTable.Meta>> levels = new java.util.TreeMap<>();
+        for (SsTable.Meta t : tables) {
+            if (t.id() < 1 || t.id() >= next)
+                throw new IOException("manifest names table " + t.id() + " outside the ids handed out (next is " + next + ")");
+            if (!ids.add(t.id())) throw new IOException("manifest names table " + t.id() + " twice");
+            if (t.level() < 0 || t.level() > MAX_LEVEL)
+                throw new IOException("manifest puts table " + t.id() + " at level " + t.level());
+            if (Entry.KEY_ORDER.compare(t.smallest(), t.largest()) > 0)
+                throw new IOException("manifest gives table " + t.id() + " a smallest key above its largest");
+            if (t.level() > 0) levels.computeIfAbsent(t.level(), l -> new ArrayList<>()).add(t);
+        }
+        for (List<SsTable.Meta> run : levels.values()) {
+            run.sort((x, y) -> Entry.KEY_ORDER.compare(x.smallest(), y.smallest()));
+            for (int i = 1; i < run.size(); i++) {
+                if (Entry.KEY_ORDER.compare(run.get(i - 1).largest(), run.get(i).smallest()) >= 0)
+                    throw new IOException("manifest has tables " + run.get(i - 1).id() + " and " + run.get(i).id()
+                            + " overlapping in level " + run.get(i).level());
+            }
         }
     }
 }
