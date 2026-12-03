@@ -9,6 +9,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -16,12 +17,26 @@ import java.util.stream.Stream;
 public final class RealDisk implements Disk {
     private final Path dir;
 
+    /**
+     * Creates the directory and any missing parents, and syncs the parent of each one it created. Creating a
+     * directory changes its parent, so without that sync a power cut could take back data/n1/raft as a whole, with the
+     * term, vote and log entries already forced inside it, and the node would restart having forgotten a vote it cast.
+     */
     public RealDisk(Path dir) {
         this.dir = dir;
         try {
+            List<Path> missing = new ArrayList<>(); // deepest first
+            for (Path p = dir.toAbsolutePath(); p != null && !Files.exists(p); p = p.getParent()) missing.add(p);
             Files.createDirectories(dir);
+            for (Path p : missing) sync(p.getParent());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void sync(Path directory) throws IOException {
+        try (FileChannel d = FileChannel.open(directory, StandardOpenOption.READ)) {
+            d.force(true);
         }
     }
 
@@ -86,8 +101,8 @@ public final class RealDisk implements Disk {
 
     @Override
     public void syncDir() {
-        try (FileChannel d = FileChannel.open(dir, StandardOpenOption.READ)) {
-            d.force(true);
+        try {
+            sync(dir);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -95,9 +110,7 @@ public final class RealDisk implements Disk {
 
     @Override
     public Disk subdir(String name) {
-        RealDisk d = new RealDisk(dir.resolve(name));
-        syncDir(); // the new directory's own entry
-        return d;
+        return new RealDisk(dir.resolve(name)); // syncs this directory if it had to create the subdirectory
     }
 
     private record RealFile(FileChannel ch) implements DiskFile {

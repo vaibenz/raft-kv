@@ -28,7 +28,7 @@ Four of these rules, plus two storage rules, have a matching mutation (`Mutation
 1. Data written to a file is durable only after `force()` (fsync).
 2. Creating, renaming or deleting a file changes its directory, and that change is durable only after `syncDir()`, even if the file's own data was forced.
 
-Everything that must change atomically (term and vote, the snapshot, the LSM manifest) goes through `writeAtomically`: write a temp file, force it, rename it over the old one, sync the directory. A crash leaves the old version or the new one, never a mix.
+Everything that must change atomically (term and vote, the snapshot, the LSM manifest) goes through `writeAtomically`: write a temp file, force it, rename it over the old one, sync the directory. A crash leaves the old version or the new one, never a mix. The same rule covers directories: `RealDisk` syncs the parent of every directory it has to create (`data/`, `data/<id>`, `raft`, `sm`), so a power cut cannot take back a node's whole `raft` directory with its forced term and vote inside.
 
 The Raft log is an append only file of `[length][term][command][crc32c]` records behind a header that records the log's first index and the term before it. On startup the records are scanned and a torn or corrupt tail is cut off.
 
