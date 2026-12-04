@@ -39,7 +39,7 @@ import raftkv.transport.TcpTransport;
  * the LSM tree under {@code data/sm}; {@code --engine memory} keeps it in a hash map and snapshots it whole. API:
  * {@code GET|HEAD|PUT|DELETE /kv/{key}} and {@code GET|HEAD /status}; HEAD answers like GET without the body. Requests sent to a follower are redirected
  * (HTTP 307) to the leader. Optional headers {@code X-Client-Id} and {@code X-Request-Seq} make retried
- * writes exactly once (a client id without a positive sequence number gets 400); a write older than the client's latest applied one gets 409. Values are capped at {@link #MAX_VALUE_BYTES}; a larger PUT gets 413. Keys are capped at {@link #MAX_KEY_BYTES}; a longer one gets 414.
+ * writes exactly once (a client id without a positive sequence number gets 400); a write older than the client's latest applied one gets 409. Values are capped at {@link #MAX_VALUE_BYTES}; a larger PUT gets 413. Keys are capped at {@link #MAX_KEY_BYTES}; a longer one gets 414. A key with a {@code .} or {@code ..} path segment gets 400.
  */
 public final class KvServer implements AutoCloseable {
     public record NodeAddress(String host, int raftPort, int httpPort) {}
@@ -193,6 +193,10 @@ public final class KvServer implements AutoCloseable {
         String key = path.substring("/kv/".length());
         if (key.isEmpty()) {
             reply(ex, 400, "missing key\n");
+            return;
+        }
+        if (hasDotSegment(key)) {
+            reply(ex, 400, "key has a \".\" or \"..\" segment, which clients resolve differently\n");
             return;
         }
         if (key.getBytes(StandardCharsets.UTF_8).length > MAX_KEY_BYTES) {
@@ -388,6 +392,18 @@ public final class KvServer implements AutoCloseable {
         } catch (java.nio.charset.CharacterCodingException e) {
             return null;
         }
+    }
+
+    /**
+     * True if a "/" separated segment of the key is "." or "..". curl, browsers and proxies remove such segments
+     * before a request is sent (RFC 3986 section 5.2.4), while other clients send the path as written. So "PUT
+     * /kv/a/../b" from one client stored the key "a/../b", and the same URL from curl read or overwrote "b": one
+     * URL, two keys, depending on the client. Refused, as decoded, so "%2E%2E" cannot slip past either.
+     */
+    static boolean hasDotSegment(String key) {
+        for (String seg : key.split("/", -1))
+            if (seg.equals(".") || seg.equals("..")) return true;
+        return false;
     }
 
     /** True if the header was sent more than once, either as two lines or as one comma separated line. */

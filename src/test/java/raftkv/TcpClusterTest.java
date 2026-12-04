@@ -227,6 +227,34 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * curl and browsers resolve "." and ".." segments before sending, other clients do not, so a key holding one named
+     * a different key depending on who asked: "PUT /kv/a/../b" stored "a/../b", which curl could only ever reach as
+     * "b". Such keys are refused, encoded dots included; dots inside a segment are ordinary characters.
+     */
+    @Test
+    public void aKeyWithADotSegmentIsRefused() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-dots");
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            for (String path : new String[] {"/kv/a/../b", "/kv/./a", "/kv/..", "/kv/a/.", "/kv/%2E%2E/b", "/kv/a/%2e"}) {
+                for (String method : new String[] {"PUT", "GET", "DELETE"}) {
+                    String head = rawRequest(port, method + " " + path + " HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n"
+                            + "Connection: close\r\n\r\nv");
+                    Check.isTrue(head.startsWith("HTTP/1.1 400"), method + " " + path + ": " + head);
+                }
+            }
+            Check.equal(0, s.store().size(), "nothing was written");
+            for (String key : new String[] {"a..b", ".hidden", "...", "a./.b"}) {
+                Check.equal(200, call("PUT", port, "/kv/" + key, "v").statusCode(), "put " + key);
+                Check.equal("v", call("GET", port, "/kv/" + key, null).body(), "get " + key);
+            }
+        }
+    }
+
     /** A read that throws (here, a corrupt LSM block) used to close the connection without a response. */
     @Test
     public void aFailedReadIsAnswered500NotADroppedConnection() throws Exception {
