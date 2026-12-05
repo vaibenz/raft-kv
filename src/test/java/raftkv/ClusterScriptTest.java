@@ -1,0 +1,76 @@
+package raftkv;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * scripts/cluster.sh on the paths that need no JVM of a node: a copy of the script in a scratch directory, with pid
+ * files pointing at stand in processes. Skipped where bash or ps is missing.
+ */
+public class ClusterScriptTest {
+    private static boolean have(String tool) {
+        for (String dir : System.getenv().getOrDefault("PATH", "").split(java.io.File.pathSeparator))
+            if (Files.isExecutable(Path.of(dir, tool))) return true;
+        return false;
+    }
+
+    private static int run(Path root, String... args) throws Exception {
+        List<String> cmd = new ArrayList<>(List.of("bash", root.resolve("scripts/cluster.sh").toString()));
+        cmd.addAll(List.of(args));
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        Check.isTrue(p.waitFor(10, TimeUnit.SECONDS), "cluster.sh " + String.join(" ", args) + " finished");
+        return p.exitValue();
+    }
+
+    /**
+     * A pid file outlives its node: after the node exits (or was stopped), the system may hand its pid to any other
+     * process, and "kill n2" used to kill -9 that process. "restart" of a node that is still up overwrote its pid file
+     * with the new process's pid, so the running node could no longer be killed or stopped through the script.
+     */
+    @Test
+    public void killAndRestartOnlyActOnTheNodesOwnProcess() throws Exception {
+        if (!have("bash") || !have("ps")) return;
+        Path root = Files.createTempDirectory("raftkv-script");
+        Files.createDirectories(root.resolve("scripts"));
+        Files.createDirectories(root.resolve("data"));
+        Files.copy(Path.of("scripts/cluster.sh"), root.resolve("scripts/cluster.sh"));
+        Process bystander = new ProcessBuilder("sleep", "60").start();
+        // Looks like n3's JVM to ps: "bash -c ... raftkv.jar --id n3 --cluster ..."
+        Process n3 = new ProcessBuilder("bash", "-c", "sleep 60; true", "raftkv.jar", "--id", "n3", "--cluster", "x")
+                .start();
+        try {
+            Path n2pid = root.resolve("data/n2.pid"), n3pid = root.resolve("data/n3.pid");
+            Files.writeString(n2pid, bystander.pid() + "\n"); // n2 is gone, and its pid now belongs to someone else
+            Check.isTrue(run(root, "kill", "n2") != 0, "kill of a node that is not running reports it");
+            Files.writeString(n2pid, bystander.pid() + "\n");
+            run(root, "stop");
+            Check.isTrue(!bystander.waitFor(300, TimeUnit.MILLISECONDS), "an unrelated process was killed");
+            Check.isTrue(!Files.exists(n2pid), "stale pid file removed");
+
+            Files.writeString(n3pid, n3.pid() + "\n");
+            Check.isTrue(run(root, "restart", "n3") != 0, "restart of a running node refused");
+            Check.equal(n3.pid() + "", Files.readString(n3pid).trim(), "pid file of the running node kept");
+            Check.equal(0, run(root, "kill", "n3"), "kill of the running node");
+            Check.isTrue(n3.waitFor(5, TimeUnit.SECONDS), "the running node was killed");
+
+            Check.equal(2, run(root, "kill"), "kill without a node is a usage error");
+            Check.equal(2, run(root, "restart", "n9"), "restart of an unknown node is a usage error");
+        } finally {
+            bystander.destroyForcibly();
+            n3.destroyForcibly();
+            try (var files = Files.walk(root)) {
+                for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) {
+                    try {
+                        Files.delete(p);
+                    } catch (IOException ignored) {
+                        // best effort
+                    }
+                }
+            }
+        }
+    }
+}
