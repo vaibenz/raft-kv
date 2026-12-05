@@ -152,6 +152,40 @@ public class RaftTest {
     }
 
     @Test
+    public void aRefusedMessageFromAnOlderTermDoesNotConfirmAReadRound() throws Exception {
+        try (Cluster c = new Cluster(5, 14)) {
+            RaftNode old = c.awaitLeader(2000);
+            c.put("k", "old", 1, 1, 2000);
+            List<String> others = c.ids.stream().filter(i -> !i.equals(old.id())).toList();
+            String buddy = others.get(0), far = others.get(1);
+            // Messages this leader sent before it restarted, from an older term and with a round number its new
+            // incarnation has not reached yet, arrive late. The follower refuses them, and its replies go back to
+            // the leader carrying the follower's term, which is the leader's current term.
+            long term = old.status().term();
+            Transport late = c.net.factory().connect("late", m -> {});
+            late.send(far, new Message.AppendEntries(term - 1, old.id(), 0, 0, List.of(), 0, Long.MAX_VALUE / 2));
+            late.send(far, new Message.InstallSnapshot(term - 1, old.id(), 0, 0, new byte[0], Long.MAX_VALUE / 2));
+            late.close();
+            Check.sleep(50);
+            Set<String> minority = Set.of(old.id(), buddy);
+            c.partition(minority, Set.copyOf(c.ids.stream().filter(i -> !minority.contains(i)).toList()));
+            c.put("k", "new", 1, 2, 3000); // committed by the new leader on the majority side
+
+            // A refusal acknowledges none of the leader's rounds. Counted as an acknowledgement, it would make a
+            // quorum with the leader and its one reachable follower for every read round to come, and the
+            // isolated leader would serve the stale value.
+            try {
+                old.readBarrier().get(500, TimeUnit.MILLISECONDS);
+                throw new AssertionError("an isolated leader confirmed a read of " + value(c, old.id(), "k"));
+            } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException expected) {
+                // ok: still waiting for a quorum, or already knows it is not leader
+            }
+            c.net.heal();
+            c.assertSafe();
+        }
+    }
+
+    @Test
     public void followerCatchesUpAfterLongOutage() {
         try (Cluster c = new Cluster(5, 6)) {
             RaftNode leader = c.awaitLeader(2000);

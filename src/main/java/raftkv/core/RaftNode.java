@@ -551,7 +551,10 @@ public final class RaftNode {
     private void onAppendEntries(AppendEntries ae) {
         long term = storage.term();
         if (ae.term() < term) {
-            send(ae.from(), new AppendReply(term, id, false, 0, 0, 0, ae.round()));
+            // Round 0, not the message's round: this refusal carries our term, which may be the sender's current
+            // term if it was elected again after a restart, and its new incarnation must not count a round number
+            // from before the restart as a confirmation of its leadership (see onAppendReply and ReadIndex).
+            send(ae.from(), new AppendReply(term, id, false, 0, 0, 0, 0));
             return;
         }
         if (role != Role.FOLLOWER) stepDown(term, ae.from());
@@ -612,7 +615,7 @@ public final class RaftNode {
     private void onInstallSnapshot(InstallSnapshot s) {
         long term = storage.term();
         if (s.term() < term) {
-            send(s.from(), new SnapshotReply(term, id, 0, s.round()));
+            send(s.from(), new SnapshotReply(term, id, 0, 0)); // round 0, as in onAppendEntries
             return;
         }
         if (role != Role.FOLLOWER) stepDown(term, s.from());
