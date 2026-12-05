@@ -120,6 +120,38 @@ public class TcpClusterTest {
     }
 
     /**
+     * A second node on a data directory in use is refused before it opens anything there, even with ports of its own,
+     * and the running node carries on. It used to open the same log and tables as the running node, where it could cut
+     * off a record being written and delete a table not yet in the manifest.
+     */
+    @Test
+    public void aSecondNodeOnADataDirectoryInUseIsRefused() throws Exception {
+        Path dir = Files.createTempDirectory("raftkv-lock").toRealPath();
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Map<String, NodeAddress> elsewhere = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        int port = cluster.get("n1").httpPort();
+        try (KvServer running = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            running.start();
+            Check.eventually(() -> running.node().status().role() == RaftNode.Role.LEADER, 5000, "single node leader");
+            Check.equal(200, call("PUT", port, "/kv/x", "1").statusCode(), "put");
+            for (String engine : new String[] {"lsm", "memory"}) {
+                try {
+                    new KvServer("n1", elsewhere, dir, RaftConfig.defaults(), engine).close();
+                    throw new AssertionError("a second " + engine + " node started on a data directory in use");
+                } catch (IOException expected) {
+                    Check.isTrue(expected.getMessage().contains("in use"), "says why: " + expected.getMessage());
+                }
+            }
+            Check.equal(200, call("PUT", port, "/kv/y", "2").statusCode(), "the running node still writes");
+            Check.equal("1", call("GET", port, "/kv/x", null).body(), "and still reads");
+        }
+        try (KvServer again = new KvServer("n1", cluster, dir, RaftConfig.defaults())) { // the lock went with it
+            again.start();
+            Check.eventually(() -> again.store().get("y") != null, 5000, "data back after a clean stop");
+        }
+    }
+
+    /**
      * Once the LSM engine's log is compacted, the snapshot keeps no image: the data before it is in data/sm only.
      * Reopening with --engine memory, or after data/sm is lost, used to start with those keys silently gone.
      */

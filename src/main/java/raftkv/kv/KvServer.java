@@ -40,6 +40,7 @@ import raftkv.transport.TcpTransport;
  * {@code GET|HEAD|PUT|DELETE /kv/{key}} and {@code GET|HEAD /status}; HEAD answers like GET without the body. Requests sent to a follower are redirected
  * (HTTP 307) to the leader. Optional headers {@code X-Client-Id} and {@code X-Request-Seq} make retried
  * writes exactly once (a client id without a positive sequence number gets 400); a write older than the client's latest applied one gets 409. Values are capped at {@link #MAX_VALUE_BYTES}; a larger PUT gets 413. Keys are capped at {@link #MAX_KEY_BYTES}; a longer one gets 414. A key with a {@code .} or {@code ..} path segment gets 400.
+ * The data directory is locked while the node runs, so a second node on it is refused.
  */
 public final class KvServer implements AutoCloseable {
     public record NodeAddress(String host, int raftPort, int httpPort) {}
@@ -59,6 +60,7 @@ public final class KvServer implements AutoCloseable {
 
     private final String id;
     private final Map<String, NodeAddress> cluster;
+    private final java.nio.channels.FileChannel lock;
     private final FileStorage storage;
     private final KvStore kv;
     private final StateMachine machine;
@@ -79,13 +81,20 @@ public final class KvServer implements AutoCloseable {
         if (self == null) throw new IllegalArgumentException("node " + id + " is not in the cluster list");
         if (!engine.equals("lsm") && !engine.equals("memory"))
             throw new IllegalArgumentException("unknown engine " + engine + " (use lsm or memory)");
-        this.storage = new FileStorage(dataDir.resolve("raft"));
+        this.lock = lockDataDir(dataDir);
+        try {
+            this.storage = new FileStorage(dataDir.resolve("raft"));
+        } catch (IOException | RuntimeException e) {
+            lock.close();
+            throw e;
+        }
         if (engine.equals("lsm")) {
             LsmStateMachine lsm;
             try {
                 lsm = new LsmStateMachine(new RealDisk(dataDir.resolve("sm")), LsmStore.Options.defaults());
             } catch (IOException | RuntimeException e) {
                 storage.close();
+                lock.close();
                 throw e;
             }
             kv = lsm;
@@ -158,6 +167,35 @@ public final class KvServer implements AutoCloseable {
                 // shutting down
             }
         }
+        try {
+            lock.close(); // releases the lock, last, once nothing in the directory is open any more
+        } catch (IOException ignored) {
+            // shutting down
+        }
+    }
+
+    /**
+     * Takes an exclusive lock on {@code dataDir/lock}, held until {@link #close()}. A second node started on a
+     * directory in use, such as "cluster.sh restart n2" while n2 still runs, used to open the same Raft log and LSM
+     * tables before it failed on the taken ports: on the way it cut off the log's last record if the running node
+     * was halfway through writing it, and deleted any table the running node had written but not yet named in its
+     * manifest. It is now refused before it opens anything. The lock is the operating system's, so it goes away
+     * with the process, even after kill -9.
+     */
+    private static java.nio.channels.FileChannel lockDataDir(Path dataDir) throws IOException {
+        new RealDisk(dataDir); // creates the directory, syncing the parent of each one it creates
+        java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(dataDir.resolve("lock"),
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+        try {
+            if (ch.tryLock() != null) return ch;
+        } catch (java.nio.channels.OverlappingFileLockException inThisProcess) {
+            // held by another server in this JVM
+        } catch (IOException | RuntimeException e) {
+            ch.close();
+            throw e;
+        }
+        ch.close();
+        throw new IOException("data directory " + dataDir + " is in use by another running node");
     }
 
     // ------------------------------------------------------------------ HTTP handlers
