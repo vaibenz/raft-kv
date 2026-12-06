@@ -265,8 +265,14 @@ public final class KvServer implements AutoCloseable {
             case "GET", "HEAD" -> { // HEAD: the same status and Content-Length, no body (see reply)
                 await(node.readBarrier(), 3);
                 byte[] v = kv.get(key);
-                if (v == null) reply(ex, 404, "not found\n");
-                else reply(ex, 200, v);
+                if (v == null) {
+                    reply(ex, 404, "not found\n");
+                } else {
+                    // A value is whatever bytes a client stored. Sent with no type, a browser opening /kv/x sniffed
+                    // a stored "<script>..." as HTML and ran it with the node's origin; now it is only ever bytes.
+                    ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                    reply(ex, 200, v);
+                }
             }
             case "PUT" -> {
                 byte[] value = readValue(ex);
@@ -456,6 +462,11 @@ public final class KvServer implements AutoCloseable {
     }
 
     private static void reply(HttpExchange ex, int status, String body) throws IOException {
+        // The messages are plain text, and an error can echo part of the request (a 500 carries the exception's
+        // message), so it must not be read as HTML either. /status sets its own JSON type first.
+        if (!ex.getResponseHeaders().containsKey("Content-Type")) {
+            ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+        }
         reply(ex, status, body.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -464,6 +475,7 @@ public final class KvServer implements AutoCloseable {
      * The JDK server must be given -1 for HEAD, or it logs a warning and drops the length, so the header is set here.
      */
     private static void reply(HttpExchange ex, int status, byte[] body) throws IOException {
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff"); // the type above is the only one to use
         if (ex.getRequestMethod().equals("HEAD")) {
             if (body.length > 0) ex.getResponseHeaders().set("Content-Length", Integer.toString(body.length));
             ex.sendResponseHeaders(status, -1);

@@ -260,6 +260,37 @@ public class TcpClusterTest {
     }
 
     /**
+     * A stored value went out with no Content-Type, so a browser opening the key sniffed "<script>" in it as HTML and
+     * ran it on the node's origin. Values are now bytes, messages plain text, and nosniff tells browsers to keep it so.
+     */
+    @Test
+    public void aValueIsNeverServedAsSomethingABrowserWouldRender() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-types");
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            String page = "<html><script>alert(document.cookie)</script></html>";
+            HttpResponse<String> r = call("PUT", port, "/kv/page", page);
+            Check.equal(200, r.statusCode(), "put");
+            Check.equal("text/plain; charset=utf-8", r.headers().firstValue("Content-Type").orElse(""), "PUT reply type");
+            for (String method : new String[] {"GET", "HEAD"}) {
+                r = call(method, port, "/kv/page", null);
+                Check.equal(200, r.statusCode(), method);
+                Check.equal("application/octet-stream", r.headers().firstValue("Content-Type").orElse(""), method + " type");
+                Check.equal("nosniff", r.headers().firstValue("X-Content-Type-Options").orElse(""), method + " nosniff");
+            }
+            Check.equal(page, call("GET", port, "/kv/page", null).body(), "the value comes back unchanged");
+            r = call("GET", port, "/kv/absent", null);
+            Check.equal("text/plain; charset=utf-8", r.headers().firstValue("Content-Type").orElse(""), "404 type");
+            Check.equal("nosniff", r.headers().firstValue("X-Content-Type-Options").orElse(""), "404 nosniff");
+            r = call("GET", port, "/status", null);
+            Check.equal("application/json", r.headers().firstValue("Content-Type").orElse(""), "status keeps its JSON type");
+        }
+    }
+
+    /**
      * curl and browsers resolve "." and ".." segments before sending, other clients do not, so a key holding one named
      * a different key depending on who asked: "PUT /kv/a/../b" stored "a/../b", which curl could only ever reach as
      * "b". Such keys are refused, encoded dots included; dots inside a segment are ordinary characters.
