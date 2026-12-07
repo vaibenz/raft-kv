@@ -295,6 +295,9 @@ public final class RaftNode {
         boolean wasLeader = role == Role.LEADER;
         role = Role.FOLLOWER;
         leaderId = newLeader;
+        // A PreVote in progress is over: its probes asked about a term that is now past (or a leader showed up), so
+        // a grant still on its way must not start an election, least of all right after we voted for someone else.
+        preVoting = false;
         if (heartbeatTimer != null) {
             heartbeatTimer.cancel();
             heartbeatTimer = null;

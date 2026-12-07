@@ -263,6 +263,82 @@ public class RaftTest {
         }
     }
 
+    /** An event loop the test turns by hand: tasks wait until {@link #drain}, timers until {@link #fireTimers}. */
+    private static final class ManualLoop implements raftkv.core.EventLoop {
+        final java.util.ArrayDeque<Runnable> tasks = new java.util.ArrayDeque<>();
+        final List<Runnable> timers = new java.util.ArrayList<>();
+
+        @Override public long nowMillis() { return 0; }
+
+        @Override
+        public boolean execute(Runnable task) {
+            tasks.add(task);
+            return true;
+        }
+
+        @Override
+        public Cancellable schedule(Runnable task, long delayMs) {
+            timers.add(task);
+            return () -> timers.remove(task);
+        }
+
+        @Override
+        public Cancellable scheduleAtFixedRate(Runnable task, long initialDelayMs, long periodMs) {
+            return schedule(task, initialDelayMs);
+        }
+
+        @Override public void shutdown() { tasks.clear(); timers.clear(); }
+
+        @Override public boolean inLoop() { return true; }
+
+        void drain() {
+            for (Runnable t; (t = tasks.poll()) != null; ) t.run();
+        }
+
+        /** Fires every timer pending now; ones they schedule wait for the next call. */
+        void fireTimers() {
+            List<Runnable> due = new java.util.ArrayList<>(timers);
+            timers.clear();
+            due.forEach(Runnable::run);
+            drain();
+        }
+    }
+
+    /**
+     * A node that has sent PreVote probes and then votes for another candidate in a higher term must drop its own
+     * PreVote. It used to keep counting grants for the probe it had sent before stepping down, so one late grant
+     * made it start an election in the next term right after voting, and that election deposed the candidate it
+     * had just voted for: the disruption PreVote is there to prevent.
+     */
+    @Test
+    public void aLatePreVoteGrantDoesNotStartAnElectionAfterVotingForAnother() {
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // the election timeout: n1 sends PreVote probes for term 1
+        Check.isTrue(sent.stream().anyMatch(m -> m instanceof Message.RequestVote rv && rv.preVote()), "probes sent");
+
+        n1.receive(new Message.RequestVote(1, "n2", 0, 0, false)); // n2 is already a candidate in term 1
+        loop.drain();
+        Check.equal("n2", storage.votedFor(), "n1 voted for n2");
+        n1.receive(new Message.VoteReply(0, "n3", true, true)); // n3's grant of n1's old probe arrives late
+        loop.drain();
+
+        Check.equal(1L, storage.term(), "n1 stayed in the term of the candidate it voted for");
+        Check.equal("n2", storage.votedFor(), "vote kept");
+        Check.isTrue(sent.stream().noneMatch(m -> m instanceof Message.RequestVote rv && !rv.preVote()),
+                "n1 asked for votes of its own");
+        n1.stop();
+    }
+
     private static RaftConfig snapshotEvery(int entries) {
         RaftConfig f = RaftConfig.fast();
         return new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(), entries);
