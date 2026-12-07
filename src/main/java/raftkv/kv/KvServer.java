@@ -35,7 +35,7 @@ import raftkv.transport.TcpTransport;
  *      --cluster n1=127.0.0.1:7001:8001,n2=127.0.0.1:7002:8002,n3=127.0.0.1:7003:8003
  * </pre>
  *
- * Each cluster entry is {@code id=host:raftPort:httpPort}. {@code --engine lsm} (the default) keeps the data in
+ * Each cluster entry is {@code id=host:raftPort:httpPort}, and a node listens on its own host only. {@code --engine lsm} (the default) keeps the data in
  * the LSM tree under {@code data/sm}; {@code --engine memory} keeps it in a hash map and snapshots it whole. API:
  * {@code GET|HEAD|PUT|DELETE /kv/{key}} and {@code GET|HEAD /status}; HEAD answers like GET without the body. Requests sent to a follower are redirected
  * (HTTP 307) to the leader. Optional headers {@code X-Client-Id} and {@code X-Request-Seq} make retried
@@ -120,14 +120,17 @@ public final class KvServer implements AutoCloseable {
             cluster.forEach((nid, a) -> raftAddrs.put(nid, new InetSocketAddress(a.host(), a.raftPort())));
             List<String> peers = new ArrayList<>(cluster.keySet());
             peers.remove(id);
+            // Both ports on the node's own host, the address the other nodes and redirected clients use, not on every
+            // interface: listed as 127.0.0.1, a node used to take Raft frames and writes from the whole network, and
+            // the Raft port believes any sender about which peer it is.
             this.node = new RaftNode(id, peers, storage, machine, config, Listener.NONE, (nid, inbound) -> {
                 try {
-                    return new TcpTransport(nid, new InetSocketAddress(self.raftPort()), raftAddrs, inbound);
+                    return new TcpTransport(nid, new InetSocketAddress(self.host(), self.raftPort()), raftAddrs, inbound);
                 } catch (IOException e) {
-                    throw new IllegalStateException("cannot bind Raft port " + self.raftPort(), e);
+                    throw new IllegalStateException("cannot bind Raft port " + self.host() + ":" + self.raftPort(), e);
                 }
             });
-            this.http = HttpServer.create(new InetSocketAddress(self.httpPort()), 128);
+            this.http = HttpServer.create(new InetSocketAddress(self.host(), self.httpPort()), 128);
         } catch (IOException | RuntimeException e) {
             // Such as the HTTP port being taken: close what is open, so the caller can retry on this data directory.
             closeStores();

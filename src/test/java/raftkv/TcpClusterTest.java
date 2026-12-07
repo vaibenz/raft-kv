@@ -120,6 +120,36 @@ public class TcpClusterTest {
     }
 
     /**
+     * A node listens on the host it is listed under, not on every interface. Listed as 127.0.0.1, as in
+     * scripts/cluster.sh, it used to accept Raft frames and HTTP writes from anyone on the network, and the Raft port
+     * takes any sender's word for which peer it is, so a stranger could pose as the leader of a higher term. Checked
+     * from this machine's first non loopback IPv4 address; skipped where it has none.
+     */
+    @Test
+    public void aNodeListensOnlyOnItsOwnHost() throws Exception {
+        java.net.InetAddress outside = null;
+        for (java.net.NetworkInterface nic : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()))
+            for (java.net.InetAddress a : java.util.Collections.list(nic.getInetAddresses()))
+                if (outside == null && a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) outside = a;
+        if (outside == null) return;
+        Path dir = Files.createTempDirectory("raftkv-bind").toRealPath();
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "single node leader");
+            Check.equal(200, call("PUT", cluster.get("n1").httpPort(), "/kv/x", "1").statusCode(), "put on its host");
+            for (int port : new int[] {cluster.get("n1").raftPort(), cluster.get("n1").httpPort()}) {
+                try (java.net.Socket sock = new java.net.Socket()) {
+                    sock.connect(new java.net.InetSocketAddress(outside, port), 1000);
+                    throw new AssertionError("port " + port + " reachable on " + outside.getHostAddress());
+                } catch (java.net.ConnectException | java.net.SocketTimeoutException expected) {
+                    // not listening there
+                }
+            }
+        }
+    }
+
+    /**
      * A second node on a data directory in use is refused before it opens anything there, even with ports of its own,
      * and the running node carries on. It used to open the same log and tables as the running node, where it could cut
      * off a record being written and delete a table not yet in the manifest.
