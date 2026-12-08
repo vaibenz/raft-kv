@@ -197,8 +197,17 @@ final class SsTable {
             int indexLength = fb.getInt();
             long bloomOffset = fb.getLong();
             int bloomLength = fb.getInt();
-            fb.getLong(); // entries
+            long entries = fb.getLong();
             if (fb.getInt() != MAGIC || fb.getInt() != crc(footer, 0, FOOTER - 4)) throw corrupt("footer", meta);
+            // The checksums only prove the file is a table, not that it is the table the manifest describes. A
+            // whole, valid table under the same name (copied in from another node's data/sm, or from a backup of
+            // a different moment) used to open and be searched with the manifest's key range, so lookups skipped
+            // the keys it holds outside that range and returned the ones it should not have. Size, entry count and
+            // (below) last key must all be the manifest's.
+            if (size != meta.size() || entries != meta.entries())
+                throw new IOException(meta.fileName() + " holds " + entries + " entries in " + size
+                        + " bytes, but the manifest records " + meta.entries() + " entries in " + meta.size()
+                        + " bytes: not the table the manifest names");
             if (indexOffset + indexLength > size || bloomOffset + bloomLength > size) throw corrupt("footer", meta);
 
             byte[] index = verified(f, indexOffset, indexLength, "block index", meta);
@@ -213,6 +222,8 @@ final class SsTable {
                 offsets[i] = ib.getLong();
                 lengths[i] = ib.getInt();
             }
+            if (n == 0 || !java.util.Arrays.equals(keys[n - 1], meta.largest()))
+                throw new IOException(meta.fileName() + " does not end at the largest key the manifest records for it");
             Bloom bloom = Bloom.decode(verified(f, bloomOffset, bloomLength, "bloom filter", meta));
             return new SsTable(meta, f, bloom, keys, offsets, lengths);
         } catch (IOException | RuntimeException e) {

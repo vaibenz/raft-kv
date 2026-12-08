@@ -54,7 +54,7 @@ Inside the LSM:
 
 * Level 0 tables may overlap and are searched newest first. Each deeper level is one sorted run, so a lookup touches at most one table per level.
 * Compaction merges level 0 into level 1 once it has a few tables. Level `i >= 1` may hold `levelBase * 10^(i-1)` bytes; when it is over, one table (chosen round robin through the key space) is merged into the overlapping tables below. Tombstones are dropped once a merge writes to the deepest level holding data.
-* Tables are written and forced before the manifest that names them. Files the manifest does not name are garbage from an interrupted flush or compaction and are deleted on open.
+* Tables are written and forced before the manifest that names them. Files the manifest does not name are garbage from an interrupted flush or compaction and are deleted on open. A table the manifest does name must match its record there (file size, entry count and last key) or the store refuses to open, so a valid table from another store or another moment is never searched as this one.
 * Every data block, the bloom filter and the block index carry a CRC32C. Corruption surfaces as an error on the read that touches it, never as wrong data.
 * Client sessions live in the same store under their own key prefix, so they are flushed, compacted and snapshotted atomically with the data they protect.
 

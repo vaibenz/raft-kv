@@ -304,4 +304,34 @@ public class LsmStoreTest {
         Check.isTrue(Arrays.equals(b("y299"), reopened.get(b("new0299"))), "restored data is durable");
         reopened.close();
     }
+    /** A store in a fresh directory with the keys prefix000 to prefix049, valued "v" + value, flushed as its table 1. */
+    private static Path oneTable(String prefix, String value) throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.defaults())) {
+            for (int i = 0; i < 50; i++) store.put(b(String.format("%s%03d", prefix, i)), b("v" + value));
+            store.flush();
+        }
+        return dir;
+    }
+
+    /**
+     * A table file is checked against what the manifest records for it, not only against its own checksums. Another
+     * store's table 1 put in place of this store's table 1 is a whole, valid table, and it used to open and be
+     * searched with this manifest's key range: every key of the real table read as absent, or, from a table of the
+     * same keys written at another time, as the other table's value.
+     */
+    @Test
+    public void aValidTableThatIsNotTheOneTheManifestNamesIsRefused() throws IOException {
+        Path mine = oneTable("a", "1");
+        String table = SsTable.Meta.fileName(1);
+        // Other keys at the same size, so only the last key tells the two apart; then the same keys, other values.
+        for (Path other : List.of(oneTable("b", "1"), oneTable("a", "22"))) {
+            Files.copy(other.resolve(table), mine.resolve(table), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try (LsmStore opened = LsmStore.open(new RealDisk(mine), LsmStore.Options.defaults())) {
+                throw new AssertionError("opened with a foreign " + table + ": a001 reads as " + s(opened.get(b("a001"))));
+            } catch (IOException expected) {
+                Check.isTrue(expected.getMessage().contains(table), "names the table: " + expected.getMessage());
+            }
+        }
+    }
 }
