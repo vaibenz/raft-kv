@@ -353,9 +353,17 @@ public final class KvServer implements AutoCloseable {
         reply(ex, 307, "redirecting to leader " + leader + "\n");
     }
 
+    /**
+     * Waits for the node. On a timeout the future is cancelled, which tells the node nobody is waiting any more: a
+     * read barrier the leader cannot confirm is then dropped instead of kept until leadership changes. A write may
+     * still commit after its future is cancelled, which is why clients retry with the same X-Request-Seq.
+     */
     private static <T> T await(CompletableFuture<T> f, int seconds) throws TimeoutException {
         try {
             return f.get(seconds, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            f.cancel(false);
+            throw e;
         } catch (ExecutionException e) {
             if (e.getCause() instanceof RuntimeException re) throw re;
             throw new IllegalStateException(e.getCause());

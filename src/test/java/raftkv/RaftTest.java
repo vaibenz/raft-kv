@@ -185,6 +185,32 @@ public class RaftTest {
         }
     }
 
+    /**
+     * A leader cut off from the majority can never confirm a read, and without hearing a newer term it stays leader.
+     * Reads the caller gave up on (KvServer cancels one when it answers 503 after 3 s) used to stay queued there until
+     * the partition healed, so clients retrying through a long partition grew the queue without end.
+     */
+    @Test
+    public void readsTheCallerGaveUpOnDoNotPileUpOnAnIsolatedLeader() throws Exception {
+        try (Cluster c = new Cluster(5, 15)) {
+            RaftNode old = c.awaitLeader(2000);
+            c.put("k", "v", 1, 1, 2000);
+            c.partition(Set.of(old.id()), Set.copyOf(c.ids.stream().filter(i -> !i.equals(old.id())).toList()));
+            for (int i = 0; i < 500; i++) old.readBarrier().cancel(false);
+            CompletableFuture<Void> last = old.readBarrier();
+            // The node runs tasks in order, so once a write proposed after the reads is in its log, every read is in.
+            long logged = old.status().lastLogIndex();
+            old.propose(KvStateMachine.put(9, 1, "never", "committed".getBytes()));
+            Check.eventually(() -> old.status().lastLogIndex() > logged, 1000, "write after the reads appended");
+            Check.equal(1, old.status().pendingReads(), "reads queued on the isolated leader, only the live one");
+            Check.isTrue(!last.isDone() || last.isCompletedExceptionally(), "an isolated leader confirmed a read");
+            c.net.heal();
+            c.awaitConvergence(5000);
+            Check.isTrue(last.isDone(), "the read still waiting was answered once the partition healed");
+            c.assertSafe();
+        }
+    }
+
     @Test
     public void followerCatchesUpAfterLongOutage() {
         try (Cluster c = new Cluster(5, 6)) {

@@ -42,7 +42,7 @@ public final class RaftNode {
 
     /** A thread safe snapshot of the node's state, for monitoring and tests. */
     public record Status(String id, Role role, long term, String leaderId, long commitIndex, long lastApplied,
-                         long lastLogIndex, long snapshotIndex) {}
+                         long lastLogIndex, long snapshotIndex, int pendingReads) {}
 
     private record PendingWrite(long term, CompletableFuture<byte[]> future) {}
 
@@ -255,7 +255,7 @@ public final class RaftNode {
 
     private void publish() {
         status = new Status(id, role, storage.term(), leaderId, commitIndex, lastApplied, storage.lastIndex(),
-                storage.snapshotIndex());
+                storage.snapshotIndex(), pendingReads.size());
     }
 
     private void send(String to, Message m) {
@@ -676,6 +676,13 @@ public final class RaftNode {
         Iterator<PendingRead> it = pendingReads.iterator();
         while (it.hasNext()) {
             PendingRead r = it.next();
+            // Given up on by the caller, such as an HTTP read that timed out and was answered 503. A leader cut off
+            // from the majority never confirms a round, so it used to keep every such read until the partition
+            // healed: a client retrying through a long partition grew this list, and the scan below, without end.
+            if (r.future.isDone()) {
+                it.remove();
+                continue;
+            }
             if (r.readIndex < 0) {
                 if (!committedInTerm) continue;
                 r.readIndex = commitIndex;
