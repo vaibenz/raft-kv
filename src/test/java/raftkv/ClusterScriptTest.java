@@ -73,4 +73,38 @@ public class ClusterScriptTest {
             }
         }
     }
+    /**
+     * A node shutting down still holds its data directory lock, so "stop" returning before the JVM was gone made
+     * "stop; start" fail with "data directory is in use". The stand in takes a second to exit after SIGTERM, as a node
+     * closing its stores does: "stop" must not return before it has.
+     */
+    @Test
+    public void stopWaitsForTheNodesToExit() throws Exception {
+        if (!have("bash") || !have("ps")) return;
+        Path root = Files.createTempDirectory("raftkv-script");
+        Files.createDirectories(root.resolve("scripts"));
+        Files.createDirectories(root.resolve("data"));
+        Files.copy(Path.of("scripts/cluster.sh"), root.resolve("scripts/cluster.sh"));
+        Process n4 = new ProcessBuilder("bash", "-c", "trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done",
+                "raftkv.jar", "--id", "n4", "--cluster", "x").start();
+        try {
+            Path n4pid = root.resolve("data/n4.pid");
+            Files.writeString(n4pid, n4.pid() + "\n");
+            Check.sleep(200); // let bash set its trap
+            Check.equal(0, run(root, "stop"), "stop");
+            Check.isTrue(n4.waitFor(200, TimeUnit.MILLISECONDS), "n4 had exited when stop returned");
+            Check.isTrue(!Files.exists(n4pid), "pid file of the stopped node removed");
+        } finally {
+            n4.destroyForcibly();
+            try (var files = Files.walk(root)) {
+                for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) {
+                    try {
+                        Files.delete(p);
+                    } catch (IOException ignored) {
+                        // best effort
+                    }
+                }
+            }
+        }
+    }
 }
