@@ -427,6 +427,20 @@ public class RaftTest {
     }
 
     @Test
+    public void aCommandTooLargeToReplicateIsRefused() throws Exception {
+        try (Cluster c = new Cluster(3, 8)) {
+            RaftNode leader = c.awaitLeader(2000);
+            try {
+                leader.propose(new byte[RaftNode.MAX_COMMAND_BYTES + 1]);
+                throw new AssertionError("a command over the limit was accepted");
+            } catch (IllegalArgumentException expected) {
+                // refused before it reached the log
+            }
+            leader.propose(KvStateMachine.put(0, 0, "after", "ok".getBytes())).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     public void followersRedirectClients() {
         try (Cluster c = new Cluster(3, 8)) {
             RaftNode leader = c.awaitLeader(2000);

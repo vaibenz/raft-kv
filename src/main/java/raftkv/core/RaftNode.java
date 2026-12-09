@@ -53,6 +53,15 @@ public final class RaftNode {
     }
 
     /** Set -Draftkv.groupCommit=false to fsync and replicate every write on its own, for comparison. */
+    /**
+     * Largest command {@link #propose} takes: 63 MiB, a MiB under the TCP transport's 64 MiB frame, which leaves
+     * room for the AppendEntries fields around it, a node id of the longest kind included. An entry is sent alone
+     * when it is over the batch byte budget, but one over the frame was dropped by the transport every time, so
+     * once the leader had it in its log no follower ever got it, nothing after it could commit, and the cluster
+     * took no more writes until that leader went away.
+     */
+    public static final int MAX_COMMAND_BYTES = (64 << 20) - (1 << 20);
+
     private static final boolean GROUP_COMMIT = !"false".equals(System.getProperty("raftkv.groupCommit"));
 
     private final String id;
@@ -178,9 +187,16 @@ public final class RaftNode {
 
     // ------------------------------------------------------------------ client API (any thread)
 
-    /** Appends a command to the replicated log. Completes with the state machine's result once committed. */
+    /**
+     * Appends a command to the replicated log. Completes with the state machine's result once committed. Throws
+     * for an empty command or one over {@link #MAX_COMMAND_BYTES}.
+     */
     public CompletableFuture<byte[]> propose(byte[] command) {
         if (command.length == 0) throw new IllegalArgumentException("empty commands are reserved for no-ops");
+        if (command.length > MAX_COMMAND_BYTES) {
+            throw new IllegalArgumentException("a " + command.length + " byte command is over the "
+                    + MAX_COMMAND_BYTES + " byte limit, and could never be replicated");
+        }
         CompletableFuture<byte[]> f = new CompletableFuture<>();
         submit(f, () -> {
             if (role != Role.LEADER) {

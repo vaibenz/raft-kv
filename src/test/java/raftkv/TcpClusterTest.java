@@ -444,6 +444,18 @@ public class TcpClusterTest {
     }
 
     @Test
+    public void theLargestCommandFitsInOneFrame() {
+        // A command the transport cannot carry used to be accepted, and then dropped on every send: no follower
+        // ever got it and nothing after it could commit. propose now refuses it, so the largest it takes must
+        // still fit in a frame, wrapped in an AppendEntries from a node with a long id.
+        byte[] frame = raftkv.transport.Codec.encode(new raftkv.core.Message.AppendEntries(Long.MAX_VALUE,
+                "n".repeat(4096), Long.MAX_VALUE, Long.MAX_VALUE,
+                java.util.List.of(new raftkv.core.LogEntry(Long.MAX_VALUE, new byte[RaftNode.MAX_COMMAND_BYTES])),
+                Long.MAX_VALUE, Long.MAX_VALUE));
+        Check.isTrue(frame.length <= TcpTransport.MAX_FRAME, "the largest command needs a " + frame.length + " byte frame");
+    }
+
+    @Test
     public void aPeerThatStopsReadingCannotPinUnboundedMemory() throws Exception {
         // b accepts the connection in the kernel but never reads, so once the socket buffers fill a's sender blocks
         // and everything after waits in a's queue. The queue was bounded only by count: 10,000 frames of up to
