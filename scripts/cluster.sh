@@ -43,23 +43,48 @@ await_exit() {
 }
 
 # Starting a node that is still up would replace its pid file with the second process's pid, after which neither
-# "kill" nor "stop" could reach the running node.
+# "kill" nor "stop" could reach the running node. Returns 1 for that, and 2 if the new node did not come up.
+#
+# A node is only reported started once its HTTP port answers. "started n1" used to be printed the moment the JVM
+# was forked, so a node that exited a second later (its port taken by another program, a damaged data directory)
+# looked started, and only showed up as "down" in status with the reason left in its log.
 start_node() {
-  local id=$1 pid
+  local id=$1 pid i
   pid=$(node_pid "$id")
   if [ -n "$pid" ]; then
     echo "$id is already running (pid $pid)" >&2
     return 1
   fi
   java -jar raftkv.jar --id "$id" --cluster "$CLUSTER" --data "data/$id" > "data/$id.log" 2>&1 &
-  echo $! > "data/$id.pid"
-  echo "started $id (pid $!)"
+  pid=$!
+  echo "$pid" > "data/$id.pid"
+  for i in $(seq 150); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "data/$id.pid"
+      echo "$id exited during start up, from data/$id.log:" >&2
+      grep -v -e '^Picked up' -e '^[[:space:]]*at ' "data/$id.log" | tail -n 3 | sed 's/^/  /' >&2
+      return 2
+    fi
+    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:800${id#n}/status"; then
+      echo "started $id (pid $pid)"
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "$id (pid $pid) is running but its HTTP port did not answer within 15 s, see data/$id.log" >&2
+  return 2
 }
 
 case "${1:-}" in
   start)
     make -s jar
-    for id in $NODES; do start_node "$id" || true; done
+    status=0
+    for id in $NODES; do
+      rc=0
+      start_node "$id" || rc=$?
+      [ "$rc" = 2 ] && status=1 # one already running is fine here, one that failed to come up is not
+    done
+    exit "$status"
     ;;
   status)
     for i in 1 2 3 4 5; do
