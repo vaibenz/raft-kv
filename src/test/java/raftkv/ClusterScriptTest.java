@@ -19,9 +19,16 @@ public class ClusterScriptTest {
     }
 
     private static int run(Path root, String... args) throws Exception {
+        return run(root, null, args);
+    }
+
+    /** Runs the script with {@code bin}, if given, first on the PATH, so its programs stand in for the real ones. */
+    private static int run(Path root, Path bin, String... args) throws Exception {
         List<String> cmd = new ArrayList<>(List.of("bash", root.resolve("scripts/cluster.sh").toString()));
         cmd.addAll(List.of(args));
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        if (bin != null) pb.environment().put("PATH", bin + java.io.File.pathSeparator + System.getenv("PATH"));
+        Process p = pb.start();
         Check.isTrue(p.waitFor(10, TimeUnit.SECONDS), "cluster.sh " + String.join(" ", args) + " finished");
         return p.exitValue();
     }
@@ -73,6 +80,55 @@ public class ClusterScriptTest {
             }
         }
     }
+    /**
+     * A node whose HTTP port is taken by another program exits during start up, but "restart" used to report it
+     * started: it only checked that something answered on the port, and the other program did. The stand in java
+     * fails a second after it is launched, as a node that cannot bind does, while a server that is not a node
+     * answers on n2's port. Skipped where curl is missing or that port is already in use.
+     */
+    @Test
+    public void aNodeIsOnlyReportedStartedWhenItIsTheOneAnswering() throws Exception {
+        if (!have("bash") || !have("ps") || !have("curl")) return;
+        com.sun.net.httpserver.HttpServer other;
+        try {
+            other = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 8002), 8);
+        } catch (java.net.BindException inUse) {
+            return;
+        }
+        other.createContext("/", ex -> {
+            byte[] body = "some other program\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, body.length);
+            try (ex; var out = ex.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        other.start();
+        Path root = Files.createTempDirectory("raftkv-script");
+        Files.createDirectories(root.resolve("scripts"));
+        Files.createDirectories(root.resolve("data"));
+        Files.createDirectories(root.resolve("bin"));
+        Files.copy(Path.of("scripts/cluster.sh"), root.resolve("scripts/cluster.sh"));
+        Path fakeJava = root.resolve("bin/java");
+        Files.writeString(fakeJava, "#!/bin/sh\nsleep 1\necho 'java.net.BindException: Address already in use' >&2\nexit 1\n");
+        Check.isTrue(fakeJava.toFile().setExecutable(true), "stand in java is executable");
+        try {
+            Check.equal(2, run(root, root.resolve("bin"), "restart", "n2"), "restart of a node that exits during start up");
+            Check.isTrue(Files.readString(root.resolve("data/n2.log")).contains("BindException"), "the node's log kept");
+            Check.isTrue(!Files.exists(root.resolve("data/n2.pid")), "no pid file for the node that exited");
+        } finally {
+            other.stop(0);
+            try (var files = Files.walk(root)) {
+                for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) {
+                    try {
+                        Files.delete(p);
+                    } catch (IOException ignored) {
+                        // best effort
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * A node shutting down still holds its data directory lock, so "stop" returning before the JVM was gone made
      * "stop; start" fail with "data directory is in use". The stand in takes a second to exit after SIGTERM, as a node

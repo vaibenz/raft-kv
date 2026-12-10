@@ -47,9 +47,10 @@ await_exit() {
 #
 # A node is only reported started once its HTTP port answers. "started n1" used to be printed the moment the JVM
 # was forked, so a node that exited a second later (its port taken by another program, a damaged data directory)
-# looked started, and only showed up as "down" in status with the reason left in its log.
+# looked started, and only showed up as "down" in status with the reason left in its log. The answer must be this
+# node's own /status: when another program holds the port (the very reason a node exits), that program answers too.
 start_node() {
-  local id=$1 pid i
+  local id=$1 pid i body
   pid=$(node_pid "$id")
   if [ -n "$pid" ]; then
     echo "$id is already running (pid $pid)" >&2
@@ -65,7 +66,8 @@ start_node() {
       grep -v -e '^Picked up' -e '^[[:space:]]*at ' "data/$id.log" | tail -n 3 | sed 's/^/  /' >&2
       return 2
     fi
-    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:800${id#n}/status"; then
+    body=$(curl -s --max-time 1 "http://127.0.0.1:800${id#n}/status" || true)
+    if [[ "$body" == *"\"id\":\"$id\""* ]]; then
       echo "started $id (pid $pid)"
       return 0
     fi
