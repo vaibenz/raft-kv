@@ -608,6 +608,14 @@ public class TcpClusterTest {
             Check.equal(200, call("PUT", leaderPort, "/kv/" + e9.repeat(512), "v").statusCode(), "512 x e-acute");
             Check.equal(414, call("PUT", leaderPort, "/kv/" + e9.repeat(513), "v").statusCode(), "513 x e-acute");
             Check.equal(null, servers.get(leader).store().get("k".repeat(KvServer.MAX_KEY_BYTES + 1)), "nothing stored");
+            // Every refusal drains the body before answering, not only the 413: a PUT refused for its key with a 1 MiB
+            // value still unread used to lose about one 414 or 400 in six to a connection reset.
+            for (int i = 0; i < 20; i++) {
+                Check.equal(414, call("PUT", leaderPort, "/kv/" + longestKey + "k", atCap).statusCode(),
+                        "key over the cap, with a large value");
+                Check.equal(400, call("PUT", leaderPort, "/kv/a/../b", atCap).statusCode(),
+                        "dot segment, with a large value");
+            }
             Check.isTrue(call("GET", followerPort, "/status", null).body().contains("\"role\":\"FOLLOWER\""),
                     "status endpoint");
             // Only GET /status itself: the context used to answer any method and any path that began with it.

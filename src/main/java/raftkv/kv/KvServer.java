@@ -374,34 +374,47 @@ public final class KvServer implements AutoCloseable {
     }
 
     /**
-     * How much of an oversized body is read and thrown away before the 413 goes out. Answering with the body still
+     * How much of an unread body is read and thrown away before an answer goes out. Answering with the body still
      * unread makes the HTTP server close the connection with the client's bytes in its receive buffer, which sends
-     * a TCP reset, and the reset can destroy the 413 before the client reads it: the client sees a broken
-     * connection instead of a clear answer. Bodies beyond this are not worth reading; those connections just close.
+     * a TCP reset, and the reset can destroy the answer before the client reads it: the client sees a broken
+     * connection instead of a clear answer. A body declared longer than the value cap plus this is not worth
+     * reading; that connection just closes.
      */
     static final long MAX_DRAIN_BYTES = 16L << 20;
 
-    /** The request body, or null if it is over {@link #MAX_VALUE_BYTES}. Never buffers more than the cap. */
+    /**
+     * The request body, or null if it is over {@link #MAX_VALUE_BYTES}. Never buffers more than the cap. What is
+     * left of an oversized body is drained by {@link #reply}, as for every other answer.
+     */
     private static byte[] readValue(HttpExchange ex) throws IOException {
+        if (declaredLength(ex) > MAX_VALUE_BYTES) return null; // over the cap before reading a byte
+        byte[] value = ex.getRequestBody().readNBytes(MAX_VALUE_BYTES + 1); // chunked bodies declare no length
+        return value.length <= MAX_VALUE_BYTES ? value : null;
+    }
+
+    /**
+     * The Content-Length, or -1 if none was sent. By value, not by digit count: a length with leading zeros
+     * ("0000000000000000000005", which the JDK server accepts) was taken as over the cap from its 22 digits alone,
+     * and a 5 byte value was answered 413.
+     */
+    private static long declaredLength(HttpExchange ex) {
         String declared = ex.getRequestHeaders().getFirst("Content-Length");
-        // By value, not by digit count: a length with leading zeros ("0000000000000000000005", which the JDK server
-        // accepts) was taken as over the cap from its 22 digits alone, and a 5 byte value was answered 413.
-        long length;
         try {
-            length = declared == null ? -1 : Long.parseLong(declared);
+            return declared == null ? -1 : Long.parseLong(declared);
         } catch (NumberFormatException e) {
-            length = Long.MAX_VALUE; // too many digits for a long: certainly over the cap
+            return Long.MAX_VALUE; // too many digits for a long: certainly over the cap
         }
-        try (InputStream in = ex.getRequestBody()) {
-            if (length > MAX_VALUE_BYTES) { // over the cap before reading a byte
-                if (length <= MAX_VALUE_BYTES + MAX_DRAIN_BYTES) discard(in, length);
-                return null;
-            }
-            byte[] value = in.readNBytes(MAX_VALUE_BYTES + 1); // chunked bodies declare no length
-            if (value.length <= MAX_VALUE_BYTES) return value;
-            discard(in, MAX_DRAIN_BYTES);
-            return null;
-        }
+    }
+
+    /**
+     * Reads and drops what is left of the request body before any answer goes out (see {@link #MAX_DRAIN_BYTES}).
+     * Only the 413 used to do this, so a PUT refused for its key (414, or 400 for a dot segment) or its headers
+     * still had its whole value unread, and about one such answer in six was lost to the reset. A body declared
+     * too large to be worth reading is left alone and its connection just closes.
+     */
+    private static void drainBody(HttpExchange ex) throws IOException {
+        if (declaredLength(ex) > MAX_VALUE_BYTES + MAX_DRAIN_BYTES) return;
+        discard(ex.getRequestBody(), MAX_VALUE_BYTES + MAX_DRAIN_BYTES);
     }
 
     /** Reads and drops up to limit bytes, through a small buffer, so nothing large is ever held in memory. */
@@ -486,6 +499,7 @@ public final class KvServer implements AutoCloseable {
      * The JDK server must be given -1 for HEAD, or it logs a warning and drops the length, so the header is set here.
      */
     private static void reply(HttpExchange ex, int status, byte[] body) throws IOException {
+        drainBody(ex);
         ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff"); // the type above is the only one to use
         if (ex.getRequestMethod().equals("HEAD")) {
             if (body.length > 0) ex.getResponseHeaders().set("Content-Length", Integer.toString(body.length));
