@@ -373,6 +373,16 @@ public class TcpClusterTest {
             Check.equal(500, r.statusCode(), "a corrupt block is a server error");
             Check.isTrue(r.body().contains("corrupt"), "the body says why: " + r.body());
         }
+        // Started again on the damaged table, the node is refused while counting its keys, and must not keep the LSM
+        // tables open: only the Raft log and the lock used to be closed, so each failed start leaked every table.
+        long before = openFilesUnder(dir.toRealPath());
+        try {
+            new KvServer("n1", cluster, dir, RaftConfig.defaults(), "lsm").close();
+            throw new AssertionError("started on a corrupt LSM table");
+        } catch (IOException | java.io.UncheckedIOException expected) {
+            Check.isTrue(expected.getMessage().contains("corrupt"), "says why: " + expected.getMessage());
+        }
+        if (before >= 0) Check.equal(before, openFilesUnder(dir.toRealPath()), "files left open by the refused start");
     }
 
     /**

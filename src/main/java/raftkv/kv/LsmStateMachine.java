@@ -37,9 +37,22 @@ public final class LsmStateMachine implements StateMachine, KvStore, AutoCloseab
      */
     private volatile int dataKeys;
 
+    /**
+     * Opens the store and counts its keys, which reads every table. A table that fails a checksum on that read is an
+     * IOException, and the store is closed before it is thrown: the caller never gets the store, so nobody else
+     * could close it, and every refused start used to leave its tables open.
+     */
     public LsmStateMachine(Disk disk, LsmStore.Options options) throws IOException {
         this.store = LsmStore.open(disk, options);
-        this.dataKeys = countDataKeys();
+        try {
+            this.dataKeys = countDataKeys();
+        } catch (UncheckedIOException e) {
+            store.close();
+            throw e.getCause();
+        } catch (RuntimeException e) {
+            store.close();
+            throw e;
+        }
     }
 
     private int countDataKeys() {
