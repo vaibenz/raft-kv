@@ -45,6 +45,8 @@ public final class TcpTransport implements Transport {
     private final ServerSocket server;
     private final Map<String, Peer> peers = new HashMap<>();
     private final Set<Socket> inboundSockets = ConcurrentHashMap.newKeySet();
+    /** Each peer's newest inbound connection, by the sender id of its first message (see {@link #readLoop}). */
+    private final Map<String, Socket> latestInbound = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
     public TcpTransport(String selfId, InetSocketAddress bind, Map<String, InetSocketAddress> peerAddresses,
@@ -93,13 +95,29 @@ public final class TcpTransport implements Transport {
         }
     }
 
+    /**
+     * Reads frames until the connection ends. A peer has one connection to us at a time, so once a peer's new
+     * connection delivers a message, its previous one is closed. Without that, a connection whose peer lost power or
+     * dropped off the network (no FIN ever arrives, and nothing sets a read timeout) was read from forever, and every
+     * such reboot or partition left one more socket and thread behind until the node ran out of file descriptors
+     * and could no longer open its own log.
+     */
     private void readLoop(Socket s) {
+        String peer = null;
         try (s; DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()))) {
-            while (!closed) inbound.accept(Codec.decode(readFrame(in)));
+            while (!closed) {
+                Message m = Codec.decode(readFrame(in));
+                if (peer == null && peers.containsKey(m.from())) {
+                    peer = m.from();
+                    closeQuietly(latestInbound.put(peer, s));
+                }
+                inbound.accept(m);
+            }
         } catch (IOException | RuntimeException e) {
             // connection dropped or garbage received: close it, the peer will reconnect
         } finally {
             inboundSockets.remove(s);
+            if (peer != null) latestInbound.remove(peer, s);
         }
     }
 

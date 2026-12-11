@@ -453,6 +453,47 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * A connection whose peer vanished without a FIN (power cut, partition) is never closed by reading from it, so
+     * each such reconnect used to leave one more socket and thread behind. A peer's new connection now replaces its
+     * old one, while messages on both still get through.
+     */
+    @Test
+    public void aPeersNewConnectionClosesItsOldOne() throws Exception {
+        Map<String, java.net.InetSocketAddress> addrs = Map.of(
+                "a", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                "b", new java.net.InetSocketAddress("127.0.0.1", freePort()));
+        java.util.concurrent.BlockingQueue<raftkv.core.Message> got = new java.util.concurrent.LinkedBlockingQueue<>();
+        TcpTransport a = new TcpTransport("a", addrs.get("a"), addrs, got::add);
+        try (java.net.Socket old = new java.net.Socket("127.0.0.1", addrs.get("a").getPort());
+             java.net.Socket fresh = new java.net.Socket("127.0.0.1", addrs.get("a").getPort())) {
+            writeFrame(old, new raftkv.core.Message.RequestVote(1, "b", 0, 0, true));
+            Check.isTrue(got.poll(5, java.util.concurrent.TimeUnit.SECONDS) != null, "message on the old connection");
+            writeFrame(fresh, new raftkv.core.Message.RequestVote(2, "b", 0, 0, true));
+            Check.isTrue(got.poll(5, java.util.concurrent.TimeUnit.SECONDS) != null, "message on the new connection");
+            old.setSoTimeout(5000);
+            try {
+                Check.equal(-1, old.getInputStream().read(), "old connection closed by a");
+            } catch (java.net.SocketTimeoutException e) {
+                throw new AssertionError("b's old connection is still open after it reconnected");
+            } catch (java.net.SocketException reset) {
+                // closed by a: fine
+            }
+            writeFrame(fresh, new raftkv.core.Message.RequestVote(3, "b", 0, 0, true));
+            Check.isTrue(got.poll(5, java.util.concurrent.TimeUnit.SECONDS) != null, "new connection still served");
+        } finally {
+            a.close();
+        }
+    }
+
+    private static void writeFrame(java.net.Socket s, raftkv.core.Message m) throws IOException {
+        byte[] frame = raftkv.transport.Codec.encode(m);
+        java.io.DataOutputStream out = new java.io.DataOutputStream(s.getOutputStream());
+        out.writeInt(frame.length);
+        out.write(frame);
+        out.flush();
+    }
+
     @Test
     public void theLargestCommandFitsInOneFrame() {
         // A command the transport cannot carry used to be accepted, and then dropped on every send: no follower
