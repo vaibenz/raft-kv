@@ -35,6 +35,7 @@ public final class Codec {
                     out.writeLong(r.lastLogIndex());
                     out.writeLong(r.lastLogTerm());
                     out.writeBoolean(r.preVote());
+                    out.writeLong(r.round());
                 }
                 case VoteReply r -> {
                     out.writeByte(VOTE_REPLY);
@@ -42,6 +43,7 @@ public final class Codec {
                     out.writeUTF(r.from());
                     out.writeBoolean(r.granted());
                     out.writeBoolean(r.preVote());
+                    out.writeLong(r.round());
                 }
                 case AppendEntries a -> {
                     out.writeByte(APPEND);
@@ -97,8 +99,9 @@ public final class Codec {
             byte type = in.readByte();
             Message m = switch (type) {
                 case REQUEST_VOTE -> new RequestVote(in.readLong(), in.readUTF(), in.readLong(), in.readLong(),
-                        in.readBoolean());
-                case VOTE_REPLY -> new VoteReply(in.readLong(), in.readUTF(), in.readBoolean(), in.readBoolean());
+                        in.readBoolean(), in.readLong());
+                case VOTE_REPLY -> new VoteReply(in.readLong(), in.readUTF(), in.readBoolean(), in.readBoolean(),
+                        in.readLong());
                 case APPEND -> {
                     long term = in.readLong();
                     String from = in.readUTF();

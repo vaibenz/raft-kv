@@ -365,6 +365,49 @@ public class RaftTest {
         n1.stop();
     }
 
+    /**
+     * A PreVote grant counts only in the round whose probe it answers. Grants were matched by sender alone, so a
+     * grant of an earlier round that arrived after a new round began was counted in it: here n3 granted n1's first
+     * probe before n2 became leader, and that late grant made n1 start an election against n2, whom n3 would by
+     * then have refused to replace.
+     */
+    @Test
+    public void aGrantFromAnEarlierPreVoteRoundIsNotCounted() {
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // first PreVote round
+        long first = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+
+        n1.receive(new Message.AppendEntries(1, "n2", 0, 0, List.of(), 0, 1)); // n2 is elected leader of term 1
+        loop.drain();
+        sent.clear();
+        loop.fireTimers(); // n2 goes quiet towards n1: a second PreVote round
+        long second = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+        Check.isTrue(second != first, "each PreVote round has its own number");
+
+        n1.receive(new Message.VoteReply(1, "n3", true, true, first)); // n3's grant of the first probe, late
+        loop.drain();
+        Check.equal(1L, storage.term(), "no election from a stale grant");
+        Check.isTrue(sent.stream().noneMatch(m -> m instanceof Message.RequestVote rv && !rv.preVote()),
+                "n1 asked for votes on a stale grant");
+
+        n1.receive(new Message.VoteReply(1, "n3", true, true, second)); // a grant of the current round still counts
+        loop.drain();
+        Check.equal(2L, storage.term(), "a current grant starts the election");
+        n1.stop();
+    }
+
     private static RaftConfig snapshotEvery(int entries) {
         RaftConfig f = RaftConfig.fast();
         return new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(), entries);

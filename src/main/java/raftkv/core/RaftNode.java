@@ -89,6 +89,12 @@ public final class RaftNode {
     private final Set<String> votes = new HashSet<>();
     private final Set<String> preVotes = new HashSet<>();
     private boolean preVoting;
+    /**
+     * Numbers this node's PreVote rounds. A grant counts only in the round whose probe it answers: grants were
+     * matched by sender alone, so a grant of an earlier round that arrived after a new round began was counted in
+     * the new one, though the peer may since have heard from a leader and would now refuse.
+     */
+    private long preVoteRound;
     private long lastHeardFromLeader = Long.MIN_VALUE / 2; // monotonic ms
 
     // Leader state
@@ -347,6 +353,7 @@ public final class RaftNode {
     private void startPreVote() {
         if (role == Role.LEADER) return;
         preVoting = true;
+        preVoteRound++;
         preVotes.clear();
         preVotes.add(id);
         resetElectionTimer();
@@ -354,7 +361,8 @@ public final class RaftNode {
             startElection();
             return;
         }
-        RequestVote probe = new RequestVote(storage.term() + 1, id, storage.lastIndex(), storage.lastTerm(), true);
+        RequestVote probe = new RequestVote(storage.term() + 1, id, storage.lastIndex(), storage.lastTerm(), true,
+                preVoteRound);
         for (String p : peers) send(p, probe);
     }
 
@@ -385,7 +393,7 @@ public final class RaftNode {
         if (rv.preVote()) {
             boolean leaderAlive = role == Role.LEADER || now() - lastHeardFromLeader < config.electionMinMs();
             boolean grant = rv.term() > storage.term() && upToDate && !leaderAlive;
-            send(rv.from(), new VoteReply(storage.term(), id, grant, true));
+            send(rv.from(), new VoteReply(storage.term(), id, grant, true, rv.round()));
             return;
         }
         boolean granted = false;
@@ -402,7 +410,7 @@ public final class RaftNode {
 
     private void onVoteReply(VoteReply vr) {
         if (vr.preVote()) {
-            if (preVoting && role != Role.LEADER && vr.granted()) {
+            if (preVoting && role != Role.LEADER && vr.granted() && vr.round() == preVoteRound) {
                 preVotes.add(vr.from());
                 if (preVotes.size() >= quorum()) startElection();
             }

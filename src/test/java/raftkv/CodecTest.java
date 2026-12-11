@@ -11,9 +11,9 @@ public class CodecTest {
     public void roundTripsEveryMessageType() {
         List<Message> messages = List.of(
                 new Message.RequestVote(7, "n1", 42, 6, false),
-                new Message.RequestVote(8, "n1", 42, 6, true),
+                new Message.RequestVote(8, "n1", 42, 6, true, 31),
                 new Message.VoteReply(7, "n2", true, false),
-                new Message.VoteReply(7, "n2", false, true),
+                new Message.VoteReply(7, "n2", false, true, 31),
                 new Message.AppendEntries(9, "n3", 10, 8,
                         List.of(new LogEntry(9, "a".getBytes()), new LogEntry(9, new byte[0])), 9, 123),
                 new Message.AppendEntries(9, "n3", 0, 0, List.of(), 0, 0),

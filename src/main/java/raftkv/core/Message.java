@@ -10,13 +10,25 @@ public sealed interface Message {
 
     /**
      * With {@code preVote} set this is a PreVote probe (Raft thesis section 9.6): {@code term} is the term the
-     * sender would use, and receivers answer without changing any of their own state.
+     * sender would use, and receivers answer without changing any of their own state. {@code round} numbers the
+     * sender's PreVote rounds, so a grant can be matched to the probe it answers; it is 0 for a real vote request.
      */
-    record RequestVote(long term, String from, long lastLogIndex, long lastLogTerm, boolean preVote)
-            implements Message {}
+    record RequestVote(long term, String from, long lastLogIndex, long lastLogTerm, boolean preVote, long round)
+            implements Message {
+        public RequestVote(long term, String from, long lastLogIndex, long lastLogTerm, boolean preVote) {
+            this(term, from, lastLogIndex, lastLogTerm, preVote, 0);
+        }
+    }
 
-    /** For a PreVote reply, {@code term} is the responder's real current term. */
-    record VoteReply(long term, String from, boolean granted, boolean preVote) implements Message {}
+    /**
+     * For a PreVote reply, {@code term} is the responder's real current term and {@code round} echoes the round of
+     * the probe it answers.
+     */
+    record VoteReply(long term, String from, boolean granted, boolean preVote, long round) implements Message {
+        public VoteReply(long term, String from, boolean granted, boolean preVote) {
+            this(term, from, granted, preVote, 0);
+        }
+    }
 
     /**
      * Replicates entries and doubles as the heartbeat. {@code round} identifies the heartbeat round so
