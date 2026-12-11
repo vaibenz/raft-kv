@@ -81,6 +81,35 @@ public class FileStorageTest {
         }
     }
 
+    @Test
+    public void lostOrCutLogIsRefusedNotReadAsEmpty() throws IOException {
+        Path dir = Files.createTempDirectory("raftkv");
+        try (FileStorage s = new FileStorage(dir)) {
+            s.setTermAndVote(3, "n2");
+            s.append(List.of(e(3, "acked")));
+            s.sync();
+        }
+        Files.delete(dir.resolve("log"));
+        expectCorrupt(dir, "log deleted next to a saved term and vote");
+
+        dir = Files.createTempDirectory("raftkv");
+        try (FileStorage s = new FileStorage(dir)) {
+            s.setTermAndVote(3, "n2");
+            s.append(List.of(e(3, "acked")));
+            s.sync();
+        }
+        Files.write(dir.resolve("log"), new byte[10]);
+        expectCorrupt(dir, "log cut to 10 bytes");
+
+        dir = Files.createTempDirectory("raftkv"); // a brand new store still starts
+        try (FileStorage s = new FileStorage(dir)) {
+            Check.equal(0L, s.lastIndex(), "fresh store has an empty log");
+        }
+        try (FileStorage s = new FileStorage(dir)) {
+            Check.equal(0L, s.lastIndex(), "fresh store reopens");
+        }
+    }
+
     /** A file body followed by its CRC32C, as FileStorage writes the meta and snapshot files. */
     private static byte[] withCrc(byte[] body) {
         java.util.zip.CRC32C c = new java.util.zip.CRC32C();

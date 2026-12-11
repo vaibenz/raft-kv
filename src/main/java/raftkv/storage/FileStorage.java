@@ -123,13 +123,24 @@ public final class FileStorage implements Storage {
         return len;
     }
 
+    /**
+     * The log is created, header and all, by an atomic write the first time the store opens, before a term, vote or
+     * snapshot can be saved. So a log that is missing, or shorter than its header, next to a meta or snapshot file was
+     * deleted or damaged, not left half made by a crash. Both used to be read as an empty log: the node came back
+     * having forgotten entries it had acknowledged, and a leader could then be elected without a committed write.
+     * Refused, like a corrupt header, so the operator restores the log or wipes the node instead.
+     */
     private void loadLog() throws IOException {
+        boolean hasState = disk.exists(META) || disk.exists(SNAPSHOT);
         if (!disk.exists(LOG)) {
+            if (hasState) throw new IOException("log file is missing but the term, vote or snapshot are on disk");
             rewriteLog(List.of());
             return;
         }
         byte[] data = disk.readAll(LOG);
-        if (data.length < LOG_HEADER) { // created but never got its header: an empty log
+        if (data.length < LOG_HEADER) {
+            if (hasState || data.length > 0)
+                throw new IOException("log file is " + data.length + " bytes, shorter than its header");
             rewriteLog(List.of());
             return;
         }

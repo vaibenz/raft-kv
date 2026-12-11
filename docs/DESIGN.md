@@ -30,7 +30,7 @@ Four of these rules, plus two storage rules, have a matching mutation (`Mutation
 
 Everything that must change atomically (term and vote, the snapshot, the LSM manifest) goes through `writeAtomically`: write a temp file, force it, rename it over the old one, sync the directory. A crash leaves the old version or the new one, never a mix. The same rule covers directories: `RealDisk` syncs the parent of every directory it has to create (`data/`, `data/<id>`, `raft`, `sm`), so a power cut cannot take back a node's whole `raft` directory with its forced term and vote inside.
 
-The Raft log is an append only file of `[length][term][command][crc32c]` records behind a header that records the log's first index and the term before it. On startup the records are scanned and a torn or corrupt tail is cut off.
+The Raft log is an append only file of `[length][term][command][crc32c]` records behind a header that records the log's first index and the term before it. On startup the records are scanned and a torn or corrupt tail is cut off. A log that is missing or shorter than its header while a term, vote or snapshot file is on disk was deleted or damaged (the log is created whole, by an atomic write, before any of those can be saved), so the node refuses to start rather than come back having forgotten entries it acknowledged.
 
 Compaction writes the snapshot first and rewrites the log second. A crash between the two leaves a log that starts before the snapshot. On startup the covered prefix is dropped, and if the log disagrees with the snapshot about the term at the snapshot's index, it belongs to an older, conflicting history and is discarded. `StorageCrashTest` checks this by crashing at random I/O calls and comparing what survives with what was promised.
 
