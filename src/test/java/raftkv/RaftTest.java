@@ -430,6 +430,40 @@ public class RaftTest {
         }
     }
 
+    /**
+     * The leader resends a snapshot to a follower that has not answered within an election timeout, so a follower that
+     * caught up from the first copy can be handed a late one for an index it has long committed. Installing it would
+     * roll its state machine and commit index back to that point, and discard log entries it has acknowledged and the
+     * leader counted towards a commit.
+     */
+    @Test
+    public void aLateSnapshotForAnIndexAlreadyCommittedIsIgnored() {
+        try (Cluster c = new Cluster(3, 16)) {
+            RaftNode leader = c.awaitLeader(2000);
+            for (int i = 1; i <= 5; i++) c.put("k", "v" + i, 1, i, 2000);
+            c.awaitConvergence(2000);
+            String f = c.ids.stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+            Set<String> rest = Set.copyOf(c.ids.stream().filter(id -> !id.equals(f)).toList());
+            c.partition(Set.of(f, "late"), rest); // no heartbeat may repair the follower before we look at it
+            RaftNode.Status before = c.node(f).status();
+
+            // An image of the state at index 1, the leader's no-op: empty, as it was then.
+            Transport late = c.net.factory().connect("late", m -> {});
+            late.send(f, new Message.InstallSnapshot(before.term(), leader.id(), 1, before.term(), new byte[0], 0));
+            late.close();
+            Check.sleep(50);
+
+            RaftNode.Status after = c.node(f).status();
+            Check.isTrue(after.commitIndex() >= before.commitIndex(), "commit index went back from "
+                    + before.commitIndex() + " to " + after.commitIndex());
+            Check.isTrue(after.lastLogIndex() >= before.lastLogIndex(), "acknowledged entries were discarded: log went from "
+                    + before.lastLogIndex() + " to " + after.lastLogIndex());
+            Check.equal("v5", value(c, f, "k"), "follower still holds the latest committed value");
+            c.net.heal();
+            c.assertSafe();
+        }
+    }
+
     @Test
     public void restartRestoresFromSnapshotAndReplaysTheRest() {
         try (Cluster c = new Cluster(3, 11, snapshotEvery(25))) {
