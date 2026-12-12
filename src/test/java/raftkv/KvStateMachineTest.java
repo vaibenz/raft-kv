@@ -55,6 +55,30 @@ public class KvStateMachineTest {
         Check.isTrue(kv.apply(5, 1, KvStateMachine.cas(0, 0, "k", null, b("c")))[0] == 0, "empty is not absent");
     }
 
+    /**
+     * HTTP threads read the in memory engine while the apply thread installs a snapshot. A key that is in both the
+     * old state and the image must be readable the whole time, and the key count must never drop to zero.
+     */
+    @Test
+    public void readsDuringRestoreSeeTheOldOrTheNewState() throws InterruptedException {
+        KvStateMachine kv = new KvStateMachine();
+        for (int i = 0; i < 2000; i++) kv.apply(i + 1, 1, KvStateMachine.put(0, 0, "k" + i, b("v")));
+        byte[] image = kv.snapshot();
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger missing = new java.util.concurrent.atomic.AtomicInteger();
+        Thread reader = new Thread(() -> {
+            while (!done.get()) if (kv.get("k0") == null || kv.size() == 0) missing.incrementAndGet();
+        });
+        reader.start();
+        try {
+            for (int i = 0; i < 500 && missing.get() == 0; i++) kv.restore(image, 2000, 1);
+        } finally {
+            done.set(true);
+            reader.join();
+        }
+        Check.equal(0, missing.get(), "reads that found k0 missing or no keys at all while a snapshot was installed");
+    }
+
     /** A DELETE must report "deleted" for a key that holds an empty value, on both engines. */
     @Test
     public void deleteOfAnEmptyValueIsReportedAsDeleted() throws IOException {

@@ -92,7 +92,11 @@ public final class KvStateMachine implements StateMachine, KvStore {
 
     private record Session(long seq, byte[] result) {}
 
-    private final Map<String, byte[]> data = new ConcurrentHashMap<>();
+    /**
+     * Replaced whole by {@link #restore}, never cleared and refilled: HTTP threads read it while the apply thread
+     * installs a snapshot, and a read in between used to find a key missing that both states hold.
+     */
+    private volatile Map<String, byte[]> data = new ConcurrentHashMap<>();
     private final Map<Long, Session> sessions = new HashMap<>(); // only touched by the apply thread
 
     public static byte[] put(long clientId, long seq, String key, byte[] value) {
@@ -188,7 +192,7 @@ public final class KvStateMachine implements StateMachine, KvStore {
      */
     @Override
     public void restore(byte[] image, long index, long term) {
-        Map<String, byte[]> newData = new HashMap<>();
+        Map<String, byte[]> newData = new ConcurrentHashMap<>();
         Map<Long, Session> newSessions = new HashMap<>();
         if (image.length > 0) {
             ByteBuffer b = ByteBuffer.wrap(image);
@@ -202,8 +206,7 @@ public final class KvStateMachine implements StateMachine, KvStore {
             }
             imageEnd(b);
         }
-        data.clear();
-        data.putAll(newData);
+        data = newData; // one step: a reader sees the old map or the new one, never an empty one
         sessions.clear();
         sessions.putAll(newSessions);
     }
