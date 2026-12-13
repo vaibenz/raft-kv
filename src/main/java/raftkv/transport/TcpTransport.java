@@ -39,6 +39,12 @@ public final class TcpTransport implements Transport {
     public static final long MAX_QUEUED_BYTES = 2L * MAX_FRAME;
     /** Frames up to this size are read into an array allocated from the length prefix; a larger one grows as it arrives. */
     static final int EAGER_FRAME_BYTES = 1 << 20;
+    /**
+     * How long an inbound connection may stay silent before its first message from a peer. A peer connects only when
+     * it has a frame to send and writes it at once, so a connection quiet this long is not one; once a peer's
+     * message arrives, the connection may idle for as long as the peer has nothing to say.
+     */
+    public static final int FIRST_MESSAGE_TIMEOUT_MS = 5_000;
 
     private final String selfId;
     private final Consumer<Message> inbound;
@@ -87,6 +93,7 @@ public final class TcpTransport implements Transport {
             try {
                 Socket s = server.accept();
                 s.setTcpNoDelay(true);
+                s.setSoTimeout(FIRST_MESSAGE_TIMEOUT_MS);
                 inboundSockets.add(s);
                 Thread.ofVirtual().start(() -> readLoop(s));
             } catch (IOException e) {
@@ -101,6 +108,10 @@ public final class TcpTransport implements Transport {
      * dropped off the network (no FIN ever arrives, and nothing sets a read timeout) was read from forever, and every
      * such reboot or partition left one more socket and thread behind until the node ran out of file descriptors
      * and could no longer open its own log.
+     *
+     * <p>Until a peer's message arrives the connection has {@link #FIRST_MESSAGE_TIMEOUT_MS} between reads. Without
+     * that, a connection that sent nothing, or a length prefix and then nothing, was read from forever, and anyone who
+     * could reach the Raft port could use up the node's file descriptors that way, as a vanished peer used to.
      */
     private void readLoop(Socket s) {
         String peer = null;
@@ -109,6 +120,7 @@ public final class TcpTransport implements Transport {
                 Message m = Codec.decode(readFrame(in));
                 if (peer == null && peers.containsKey(m.from())) {
                     peer = m.from();
+                    s.setSoTimeout(0); // a peer's connection may idle: a follower's peers often have nothing to send
                     closeQuietly(latestInbound.put(peer, s));
                 }
                 inbound.accept(m);

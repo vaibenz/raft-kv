@@ -486,6 +486,45 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * A connection that never delivers a peer's message, here one that sends nothing and one that sends half a
+     * frame's length prefix, used to be read from forever: anyone who could reach the Raft port could hold a socket
+     * and a thread per connection until the node ran out of file descriptors. They are now closed once they stay
+     * silent for {@link TcpTransport#FIRST_MESSAGE_TIMEOUT_MS}, while a peer's connection may idle for longer.
+     */
+    @Test
+    public void aConnectionThatNeverSendsAPeersMessageIsClosed() throws Exception {
+        Map<String, java.net.InetSocketAddress> addrs = Map.of(
+                "a", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                "b", new java.net.InetSocketAddress("127.0.0.1", freePort()));
+        java.util.concurrent.BlockingQueue<raftkv.core.Message> got = new java.util.concurrent.LinkedBlockingQueue<>();
+        TcpTransport a = new TcpTransport("a", addrs.get("a"), addrs, got::add);
+        int port = addrs.get("a").getPort();
+        try (java.net.Socket silent = new java.net.Socket("127.0.0.1", port);
+             java.net.Socket partial = new java.net.Socket("127.0.0.1", port);
+             java.net.Socket peer = new java.net.Socket("127.0.0.1", port)) {
+            partial.getOutputStream().write(new byte[] {0, 0});
+            writeFrame(peer, new raftkv.core.Message.RequestVote(1, "b", 0, 0, true));
+            Check.isTrue(got.poll(5, java.util.concurrent.TimeUnit.SECONDS) != null, "the peer's message");
+            for (java.net.Socket s : new java.net.Socket[] {silent, partial}) {
+                s.setSoTimeout(TcpTransport.FIRST_MESSAGE_TIMEOUT_MS + 5000);
+                try {
+                    Check.equal(-1, s.getInputStream().read(), "connection closed by a");
+                } catch (java.net.SocketTimeoutException e) {
+                    throw new AssertionError("a connection that never sent a message is still open");
+                } catch (java.net.SocketException reset) {
+                    // closed by a: fine
+                }
+            }
+            Check.sleep(1000); // the peer has now been quiet for longer than the timeout
+            writeFrame(peer, new raftkv.core.Message.RequestVote(2, "b", 0, 0, true));
+            Check.isTrue(got.poll(5, java.util.concurrent.TimeUnit.SECONDS) != null,
+                    "the peer's connection still served after idling past the timeout");
+        } finally {
+            a.close();
+        }
+    }
+
     private static void writeFrame(java.net.Socket s, raftkv.core.Message m) throws IOException {
         byte[] frame = raftkv.transport.Codec.encode(m);
         java.io.DataOutputStream out = new java.io.DataOutputStream(s.getOutputStream());
