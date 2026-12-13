@@ -503,6 +503,56 @@ public class RaftTest {
         }
     }
 
+    /**
+     * After a restart, entries the LSM has already flushed must not be applied to it again. Every memtable flush
+     * moves the LSM's durable index past the log's snapshot, and recover() moves the snapshot up to it. Nothing
+     * covered that step: removed, every other test, the simulator's seeds included, still passed, while the
+     * restarted node replayed the log from its older snapshot onto the newer state. A write without a client id
+     * is not deduplicated, so a compare and set that failed the first time succeeded on the replay: x ended at
+     * "c" on this node, while the log committed "b" and every other replica holds it.
+     */
+    @Test
+    public void aRestartDoesNotApplyAgainWhatTheLsmAlreadyFlushed() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("raftkv-sm");
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        raftkv.transport.TransportFactory none = (id, inbound) -> new Transport() {
+            @Override public void send(String to, Message m) {}
+
+            @Override public void close() {}
+        };
+        try (raftkv.kv.LsmStateMachine lsm = new raftkv.kv.LsmStateMachine(new raftkv.io.RealDisk(dir),
+                raftkv.lsm.LsmStore.Options.tiny())) {
+            ManualLoop loop = new ManualLoop();
+            RaftNode n1 = new RaftNode("n1", List.of(), storage, lsm, RaftConfig.fast(), raftkv.core.Listener.NONE,
+                    none, loop, new java.util.Random(1));
+            n1.start();
+            loop.drain();
+            loop.fireTimers(); // a single node elects itself
+            Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads");
+            CompletableFuture<byte[]> miss = n1.propose(KvStateMachine.cas(0, 0, "x", "b".getBytes(), "c".getBytes()));
+            CompletableFuture<byte[]> hit = n1.propose(KvStateMachine.cas(0, 0, "x", null, "b".getBytes()));
+            loop.drain();
+            Check.isTrue(miss.getNow(null) == KvStateMachine.CAS_FAILED, "x is absent, so b -> c fails");
+            Check.isTrue(hit.getNow(null) == KvStateMachine.CAS_OK, "absent -> b succeeds");
+            lsm.store().flush(); // as a full memtable would: the LSM is now durable at the second write
+            Check.isTrue(lsm.durableIndex() > storage.snapshotIndex(), "the LSM is ahead of the log's snapshot");
+            n1.stop();
+        }
+        try (raftkv.kv.LsmStateMachine lsm = new raftkv.kv.LsmStateMachine(new raftkv.io.RealDisk(dir),
+                raftkv.lsm.LsmStore.Options.tiny())) {
+            ManualLoop loop = new ManualLoop();
+            RaftNode n1 = new RaftNode("n1", List.of(), storage, lsm, RaftConfig.fast(), raftkv.core.Listener.NONE,
+                    none, loop, new java.util.Random(1));
+            n1.start();
+            loop.drain();
+            loop.fireTimers(); // elected again; its no-op commits and applies the rest of the log
+            Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads again");
+            Check.equal(n1.status().lastLogIndex(), n1.status().lastApplied(), "log applied");
+            Check.equal("b", new String(lsm.get("x")), "x after the restart");
+            n1.stop();
+        }
+    }
+
     @Test
     public void aCommandTooLargeToReplicateIsRefused() throws Exception {
         try (Cluster c = new Cluster(3, 8)) {
