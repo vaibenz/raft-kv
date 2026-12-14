@@ -48,7 +48,7 @@ That makes the log the source of truth for anything not yet flushed, so Raft mus
 * `restore(image, index, term)` installs a snapshot from the leader, and the LSM makes it durable before returning.
 * `durableIndex()` tells Raft how far the machine's own storage is durable.
 
-The ordering rule is: **the state machine always moves first, then the log.** A crash between the two leaves the machine ahead of the log's snapshot, never behind it. On restart `RaftNode.recover()` notices this and finishes the interrupted step by installing a snapshot marker at the machine's durable position. If the order were reversed, a crash could leave a log that has discarded entries the machine never made durable, and that state would be gone for good.
+The ordering rule is: **the state machine always moves first, then the log.** A crash between the two leaves the machine ahead of the log's snapshot, never behind it. On restart `RaftNode.recover()` notices this and finishes the interrupted step by installing a snapshot marker at the machine's durable position. If the order were reversed, a crash could leave a log that has discarded entries the machine never made durable, and that state would be gone for good. The machine can be behind the snapshot only when the log's snapshot holds an image the machine has not seen: always for the in memory machine, and for the LSM when the node ran with `--engine memory` on its data directory since the LSM last flushed. `recover()` then installs that image.
 
 Inside the LSM:
 

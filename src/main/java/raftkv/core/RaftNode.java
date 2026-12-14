@@ -158,11 +158,17 @@ public final class RaftNode {
      * log's snapshot if the node crashed between the two steps of a compaction or a snapshot install (the machine
      * always goes first); finishing the second step here makes the log start where the machine's state ends.
      * The log after that point is replayed as it is committed.
+     *
+     * <p>A machine behind the log's snapshot gets the snapshot's image: the log no longer holds the entries in
+     * between. An in memory machine is always behind (it keeps nothing of its own). A durable one is behind when the
+     * in memory engine ran on its data directory since it last flushed and compacted the log into a snapshot image:
+     * only a machine with nothing durable used to get the image, so the LSM came back at its older position, skipped
+     * every write between it and the snapshot, and served that state as current.
      */
     private void recover() {
         long durable = stateMachine.durableIndex();
         if (durable > storage.snapshotIndex()) storage.installSnapshot(durable, stateMachine.durableTerm(), new byte[0]);
-        if (durable == 0 && storage.snapshotIndex() > 0)
+        if (durable < storage.snapshotIndex())
             stateMachine.restore(storage.snapshotData(), storage.snapshotIndex(), storage.snapshotTerm());
         commitIndex = lastApplied = storage.snapshotIndex();
     }

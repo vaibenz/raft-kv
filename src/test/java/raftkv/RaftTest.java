@@ -636,6 +636,48 @@ public class RaftTest {
         }
     }
 
+    /**
+     * The LSM flushed x=old at index 1, then the node ran with the in memory engine, which wrote x=new and y=1 and
+     * compacted the log into a snapshot image at index 3. Back on the LSM engine, recover() only restored the image
+     * into a machine with nothing durable, so the LSM stayed at index 1, the log went on from 3, and the node served
+     * x=old with y missing.
+     */
+    @Test
+    public void aRestartInstallsTheLogsSnapshotIntoAnLsmThatIsBehindIt() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("raftkv-sm");
+        try (raftkv.kv.LsmStateMachine lsm = new raftkv.kv.LsmStateMachine(new raftkv.io.RealDisk(dir),
+                raftkv.lsm.LsmStore.Options.tiny())) {
+            lsm.apply(1, 1, KvStateMachine.put(0, 0, "x", "old".getBytes()));
+            lsm.checkpoint(1, 1);
+        }
+        KvStateMachine memory = new KvStateMachine(); // the in memory engine's run on the same log
+        memory.apply(1, 1, KvStateMachine.put(0, 0, "x", "old".getBytes()));
+        memory.apply(2, 1, KvStateMachine.put(0, 0, "x", "new".getBytes()));
+        memory.apply(3, 1, KvStateMachine.put(0, 0, "y", "1".getBytes()));
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        storage.installSnapshot(3, 1, memory.checkpoint(3, 1));
+
+        try (raftkv.kv.LsmStateMachine lsm = new raftkv.kv.LsmStateMachine(new raftkv.io.RealDisk(dir),
+                raftkv.lsm.LsmStore.Options.tiny())) {
+            Check.equal(1L, lsm.durableIndex(), "the LSM is behind the log's snapshot");
+            ManualLoop loop = new ManualLoop();
+            RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, lsm, RaftConfig.fast(),
+                    raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                        @Override public void send(String to, Message m) {}
+
+                        @Override public void close() {}
+                    }, loop, new java.util.Random(1));
+            n1.start();
+            loop.drain();
+            Check.equal(3L, n1.status().lastApplied(), "applied up to the snapshot");
+            Check.equal("new", lsm.get("x") == null ? null : new String(lsm.get("x")), "x after the restart");
+            Check.equal("1", lsm.get("y") == null ? null : new String(lsm.get("y")), "y after the restart");
+            Check.equal(3L, lsm.durableIndex(), "the image is durable in the LSM");
+            n1.stop();
+        }
+    }
+
     @Test
     public void aCommandTooLargeToReplicateIsRefused() throws Exception {
         try (Cluster c = new Cluster(3, 8)) {
