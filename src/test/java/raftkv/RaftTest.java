@@ -409,6 +409,47 @@ public class RaftTest {
     }
 
     /**
+     * A vote counts only in the term it was granted in. Here n2's grant of n1's term 1 candidacy arrives after that
+     * election timed out and n1 is a candidate in term 2, which n2 may since have voted for someone else in. Counted,
+     * it would make n1 leader of term 2 next to that other candidate: two leaders in one term, the first thing Raft
+     * rules out. Nothing covered the term check on a vote reply: removed, every test and 500 simulator seeds still
+     * passed.
+     */
+    @Test
+    public void aVoteGrantedInAnEarlierTermIsNotCounted() {
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        for (long term = 1; term <= 2; term++) { // two elections in a row, each after a granted PreVote
+            sent.clear();
+            loop.fireTimers();
+            long round = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                    .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+            n1.receive(new Message.VoteReply(term - 1, "n3", true, true, round));
+            loop.drain();
+            Check.equal(term, storage.term(), "n1 stands for election");
+            Check.equal(RaftNode.Role.CANDIDATE, n1.status().role(), "n1 is a candidate");
+        }
+
+        n1.receive(new Message.VoteReply(1, "n2", true, false)); // n2's grant of the term 1 election, late
+        loop.drain();
+        Check.equal(RaftNode.Role.CANDIDATE, n1.status().role(), "a term 1 vote made n1 leader of term 2");
+
+        n1.receive(new Message.VoteReply(2, "n2", true, false)); // a grant in the current term still counts
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "a term 2 vote makes n1 leader");
+        n1.stop();
+    }
+
+    /**
      * A follower may commit only up to the last entry the AppendEntries proved matches the leader's log (Figure 2,
      * receiver rule 5), never all the way to the leader's commit index when its own log runs further. Here n1 holds
      * x=stale at index 3 from term 1, which no leader ever committed, while leader n2 committed x=new at index 3 in
