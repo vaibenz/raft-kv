@@ -408,6 +408,48 @@ public class RaftTest {
         n1.stop();
     }
 
+    /**
+     * A follower may commit only up to the last entry the AppendEntries proved matches the leader's log (Figure 2,
+     * receiver rule 5), never all the way to the leader's commit index when its own log runs further. Here n1 holds
+     * x=stale at index 3 from term 1, which no leader ever committed, while leader n2 committed x=new at index 3 in
+     * term 2. A batch cut short at index 2 carries a leader commit of 3: committing to 3 then would apply x=stale
+     * on n1 and its replica would diverge for good. Nothing covered this: with the commit taken as the leader's,
+     * capped only by the log's end, every test and 500 simulator seeds still passed.
+     */
+    @Test
+    public void aFollowerCommitsNoFurtherThanTheEntriesKnownToMatchTheLeader() {
+        ManualLoop loop = new ManualLoop();
+        KvStateMachine machine = new KvStateMachine();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        storage.append(List.of(new raftkv.core.LogEntry(1, new byte[0]),
+                new raftkv.core.LogEntry(1, KvStateMachine.put(0, 0, "a", "1".getBytes())),
+                new raftkv.core.LogEntry(1, KvStateMachine.put(0, 0, "x", "stale".getBytes()))));
+        storage.sync();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, machine, RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) {}
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+
+        // n2, leader of term 2, has a=1 at index 2 too but x=new at index 3, committed. Its batch stops at index 2.
+        n1.receive(new Message.AppendEntries(2, "n2", 1, 1,
+                List.of(new raftkv.core.LogEntry(1, KvStateMachine.put(0, 0, "a", "1".getBytes()))), 3, 1));
+        loop.drain();
+        Check.equal(2L, n1.status().commitIndex(), "commit index after a batch that ends at index 2");
+        Check.isTrue(machine.get("x") == null, "x=stale, never committed, was applied");
+
+        n1.receive(new Message.AppendEntries(2, "n2", 2, 1,
+                List.of(new raftkv.core.LogEntry(2, KvStateMachine.put(0, 0, "x", "new".getBytes()))), 3, 2));
+        loop.drain();
+        Check.equal(3L, n1.status().commitIndex(), "commit index once index 3 matches the leader");
+        Check.equal("new", new String(machine.get("x")), "x as the leader committed it");
+        n1.stop();
+    }
+
     private static RaftConfig snapshotEvery(int entries) {
         RaftConfig f = RaftConfig.fast();
         return new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(), entries);
