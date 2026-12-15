@@ -186,6 +186,41 @@ public class RaftTest {
     }
 
     /**
+     * Replies a follower sent to this leader's previous incarnation, in an older term, arrive after it restarted and
+     * was elected again. Its round numbers start over from 0 after a restart, so the high round they carry must not
+     * count towards a read round of the new term, or two followers it cannot reach would confirm its reads.
+     */
+    @Test
+    public void aReplyFromAnOlderTermDoesNotConfirmAReadRound() throws Exception {
+        try (Cluster c = new Cluster(5, 16)) {
+            RaftNode old = c.awaitLeader(2000);
+            c.put("k", "old", 1, 1, 2000);
+            List<String> others = c.ids.stream().filter(i -> !i.equals(old.id())).toList();
+            String buddy = others.get(0), far1 = others.get(1), far2 = others.get(2);
+            long term = old.status().term();
+            long lateRound = Long.MAX_VALUE / 2;
+            Transport late = c.net.factory().connect("late", m -> {});
+            late.send(old.id(), new Message.AppendReply(term - 1, far1, true, 0, 0, 0, lateRound));
+            late.send(old.id(), new Message.SnapshotReply(term - 1, far2, 0, lateRound));
+            late.close();
+            Check.sleep(50);
+            Check.equal(old.id(), c.leader().id(), "leader after the late replies");
+            Set<String> minority = Set.of(old.id(), buddy);
+            c.partition(minority, Set.copyOf(c.ids.stream().filter(i -> !minority.contains(i)).toList()));
+            c.put("k", "new", 1, 2, 3000); // committed by the new leader on the majority side
+
+            try {
+                old.readBarrier().get(500, TimeUnit.MILLISECONDS);
+                throw new AssertionError("an isolated leader confirmed a read of " + value(c, old.id(), "k"));
+            } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException expected) {
+                // ok: still waiting for a quorum, or already knows it is not leader
+            }
+            c.net.heal();
+            c.assertSafe();
+        }
+    }
+
+    /**
      * A leader cut off from the majority can never confirm a read, and without hearing a newer term it stays leader.
      * Reads the caller gave up on (KvServer cancels one when it answers 503 after 3 s) used to stay queued there until
      * the partition healed, so clients retrying through a long partition grew the queue without end.
