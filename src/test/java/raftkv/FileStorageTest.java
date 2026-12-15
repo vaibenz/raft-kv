@@ -144,6 +144,40 @@ public class FileStorageTest {
         expectCorrupt(dir, "meta with a byte after the vote");
     }
 
+    /**
+     * installSnapshot saves the snapshot file and then rewrites the log, so a crash between the two leaves the old log,
+     * which starts before the snapshot. Its entries after the snapshot may be kept only if its entry at the snapshot's
+     * index has the snapshot's term. With another term the log is from a conflicting history: kept, its stale entries
+     * of term 1 would sit after a term 2 snapshot, the node would report a last log term of 1, and it would vote for a
+     * candidate that lacks the committed entry at index 3.
+     */
+    @Test
+    public void aLogLeftBehindByASnapshotIsKeptOnlyIfItAgreesWithIt() throws IOException {
+        for (long snapTerm : new long[] {1, 2}) {
+            Path dir = Files.createTempDirectory("raftkv");
+            try (FileStorage s = new FileStorage(dir)) {
+                s.append(List.of(e(1, "a"), e(1, "b"), e(1, "c"), e(1, "d"), e(1, "e")));
+                s.sync();
+            }
+            byte[] image = "image".getBytes();
+            Files.write(dir.resolve("snapshot"), withCrc(java.nio.ByteBuffer.allocate(20 + image.length).putLong(3)
+                    .putLong(snapTerm).putInt(image.length).put(image).array()));
+            for (int open = 0; open < 2; open++) { // the second open reads the log the first one rewrote
+                try (FileStorage s = new FileStorage(dir)) {
+                    Check.equal(3L, s.snapshotIndex(), "snapshot index");
+                    Check.equal(snapTerm, s.snapshotTerm(), "snapshot term");
+                    if (snapTerm == 1) {
+                        Check.equal(5L, s.lastIndex(), "entries after an agreeing snapshot are kept");
+                        Check.equal("d", new String(s.get(4).command()), "first entry after the snapshot");
+                    } else {
+                        Check.equal(3L, s.lastIndex(), "nothing kept from a log that conflicts with the snapshot");
+                        Check.equal(2L, s.lastTerm(), "last log term");
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     public void metaChecksumIsCheckedAndGoodFilesStillLoad() throws IOException {
         Path dir = Files.createTempDirectory("raftkv");
