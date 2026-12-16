@@ -525,6 +525,43 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * A connection whose first message names a node that is not a peer (another cluster's node, this node's own id,
+     * or anyone else) is closed at once and its message dropped. It used to be kept open for as long as it sent a
+     * message every few seconds, so such senders could hold a socket and thread each without limit.
+     */
+    @Test
+    public void aConnectionWhoseFirstMessageIsNotFromAPeerIsClosed() throws Exception {
+        Map<String, java.net.InetSocketAddress> addrs = Map.of(
+                "a", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                "b", new java.net.InetSocketAddress("127.0.0.1", freePort()));
+        java.util.concurrent.BlockingQueue<raftkv.core.Message> got = new java.util.concurrent.LinkedBlockingQueue<>();
+        TcpTransport a = new TcpTransport("a", addrs.get("a"), addrs, got::add);
+        int port = addrs.get("a").getPort();
+        try (java.net.Socket stranger = new java.net.Socket("127.0.0.1", port);
+             java.net.Socket self = new java.net.Socket("127.0.0.1", port);
+             java.net.Socket peer = new java.net.Socket("127.0.0.1", port)) {
+            writeFrame(stranger, new raftkv.core.Message.RequestVote(1, "z", 0, 0, true));
+            writeFrame(self, new raftkv.core.Message.RequestVote(1, "a", 0, 0, true));
+            for (java.net.Socket s : new java.net.Socket[] {stranger, self}) {
+                s.setSoTimeout(TcpTransport.FIRST_MESSAGE_TIMEOUT_MS / 2); // well before the silence timeout
+                try {
+                    Check.equal(-1, s.getInputStream().read(), "connection closed by a");
+                } catch (java.net.SocketTimeoutException e) {
+                    throw new AssertionError("a connection whose first message is not from a peer is still open");
+                } catch (java.net.SocketException reset) {
+                    // closed by a: fine
+                }
+            }
+            Check.isTrue(got.isEmpty(), "messages from outside the cluster delivered: " + got);
+            writeFrame(peer, new raftkv.core.Message.RequestVote(2, "b", 0, 0, true));
+            raftkv.core.Message m = got.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+            Check.isTrue(m != null && m.from().equals("b"), "the peer's message still delivered: " + m);
+        } finally {
+            a.close();
+        }
+    }
+
     private static void writeFrame(java.net.Socket s, raftkv.core.Message m) throws IOException {
         byte[] frame = raftkv.transport.Codec.encode(m);
         java.io.DataOutputStream out = new java.io.DataOutputStream(s.getOutputStream());

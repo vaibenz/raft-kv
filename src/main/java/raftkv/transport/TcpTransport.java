@@ -112,13 +112,20 @@ public final class TcpTransport implements Transport {
      * <p>Until a peer's message arrives the connection has {@link #FIRST_MESSAGE_TIMEOUT_MS} between reads. Without
      * that, a connection that sent nothing, or a length prefix and then nothing, was read from forever, and anyone who
      * could reach the Raft port could use up the node's file descriptors that way, as a vanished peer used to.
+     *
+     * <p>A connection whose first message is not from a configured peer is closed at once. It used to be kept, with
+     * the timeout above between reads, so a sender that named an unknown node and wrote a message every few seconds
+     * held its socket and thread forever, and opening many such connections used up the descriptors all the same.
      */
     private void readLoop(Socket s) {
         String peer = null;
         try (s; DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()))) {
             while (!closed) {
                 Message m = Codec.decode(readFrame(in));
-                if (peer == null && peers.containsKey(m.from())) {
+                if (peer == null) {
+                    // Not one of our peers (another cluster, or anyone else who reached the port): RaftNode would drop
+                    // every message anyway, so close now rather than keep a socket and thread for each such sender.
+                    if (!peers.containsKey(m.from())) return;
                     peer = m.from();
                     s.setSoTimeout(0); // a peer's connection may idle: a follower's peers often have nothing to send
                     closeQuietly(latestInbound.put(peer, s));
