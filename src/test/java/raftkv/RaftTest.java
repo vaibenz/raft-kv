@@ -526,6 +526,53 @@ public class RaftTest {
         n1.stop();
     }
 
+    /**
+     * Pipelined AppendEntries can arrive out of order, so a follower that already holds entries 1 to 3 from the leader
+     * can then be handed an older message carrying only entry 1. It must keep 2 and 3: it acknowledged them, and the
+     * leader may already have counted them towards a commit. Cutting the log back to the end of every message lost them
+     * here, and if the leader then crashed a committed write could be gone. Only an entry whose term really differs
+     * from the leader's may truncate the log.
+     */
+    @Test
+    public void aStaleShorterAppendDoesNotTruncateEntriesAlreadyAcknowledged() {
+        ManualLoop loop = new ManualLoop();
+        KvStateMachine machine = new KvStateMachine();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        List<Message> sent = new java.util.ArrayList<>();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, machine, RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+
+        raftkv.core.LogEntry a = new raftkv.core.LogEntry(2, KvStateMachine.put(0, 0, "a", "1".getBytes()));
+        raftkv.core.LogEntry b = new raftkv.core.LogEntry(2, KvStateMachine.put(0, 0, "b", "2".getBytes()));
+        raftkv.core.LogEntry c = new raftkv.core.LogEntry(2, KvStateMachine.put(0, 0, "c", "3".getBytes()));
+        n1.receive(new Message.AppendEntries(2, "n2", 0, 0, List.of(a, b, c), 0, 2));
+        loop.drain();
+        Check.equal(3L, n1.status().lastLogIndex(), "entries 1 to 3 appended");
+
+        n1.receive(new Message.AppendEntries(2, "n2", 0, 0, List.of(a), 0, 1)); // the older message, late
+        loop.drain();
+        Check.equal(3L, n1.status().lastLogIndex(), "entries 2 and 3 kept after a late message that stops at 1");
+        Check.equal(2L, storage.termAt(3), "term of entry 3");
+        Message.AppendReply last = (Message.AppendReply) sent.get(sent.size() - 1);
+        Check.isTrue(last.success(), "the late message is still accepted");
+
+        // A real conflict does truncate: the leader of term 3 has a different entry 2 and no entry 3.
+        raftkv.core.LogEntry b3 = new raftkv.core.LogEntry(3, KvStateMachine.put(0, 0, "b", "new".getBytes()));
+        n1.receive(new Message.AppendEntries(3, "n3", 1, 2, List.of(b3), 2, 3));
+        loop.drain();
+        Check.equal(2L, n1.status().lastLogIndex(), "the conflicting suffix is replaced");
+        Check.equal(3L, storage.termAt(2), "term of the leader's entry 2");
+        Check.equal("new", new String(machine.get("b")), "b as the new leader committed it");
+        Check.isTrue(machine.get("c") == null, "c, never committed, was not applied");
+        n1.stop();
+    }
+
     private static RaftConfig snapshotEvery(int entries) {
         RaftConfig f = RaftConfig.fast();
         return new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(), entries);
