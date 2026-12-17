@@ -1,6 +1,7 @@
 package raftkv;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -591,6 +592,39 @@ public class RaftTest {
             Check.isTrue(c.node(down).status().snapshotIndex() > 0, "follower installed a snapshot");
             Check.equal(c.machine(leader.id()).dump(), c.machine(down).dump(), "same state as the leader");
             Check.equal("v399", value(c, down, "k39"), "latest value");
+            c.assertSafe();
+        }
+    }
+
+    /**
+     * A follower on the in memory engine that caught up through InstallSnapshot holds the state before the snapshot
+     * index only in the image it was sent: its log starts after it. So the image must be kept in its storage along
+     * with the index. Were it kept with an empty image, the follower would restart with every key the snapshot covers
+     * gone and then apply only the entries after it: a replica that silently disagrees with the rest and can be elected.
+     * The follower is cut off before it restarts, so it can only come back from its own disk.
+     */
+    @Test
+    public void aFollowerRestartsFromTheSnapshotItInstalled() {
+        try (Cluster c = new Cluster(3, 21, snapshotEvery(50))) {
+            RaftNode leader = c.awaitLeader(2000);
+            String down = c.ids.stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+            c.crash(down);
+            for (int i = 0; i < 200; i++) c.put("k" + (i % 20), "v" + i, 1, i + 1, 2000);
+            c.restart(down);
+            c.awaitConvergence(5000);
+            long installed = c.node(down).status().snapshotIndex();
+            Check.isTrue(installed > 0, "follower installed a snapshot");
+            Map<String, String> expected = c.machine(down).dump();
+
+            c.partition(Set.of(down), Set.copyOf(c.ids.stream().filter(id -> !id.equals(down)).toList()));
+            c.crash(down);
+            c.restart(down);
+            Check.eventually(() -> c.node(down).status().lastApplied() == installed, 2000,
+                    "restored up to the snapshot at " + installed + ": " + c.node(down).status());
+            Check.equal(20, c.machine(down).dump().size(), "every key the snapshot covers is back");
+            c.net.heal();
+            c.awaitConvergence(5000);
+            Check.equal(expected, c.machine(down).dump(), "same state as before the restart");
             c.assertSafe();
         }
     }
