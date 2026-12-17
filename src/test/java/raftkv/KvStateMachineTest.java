@@ -240,6 +240,32 @@ public class KvStateMachineTest {
         }
     }
 
+    /**
+     * Raft compacts its log up to an index as soon as checkpoint(index) returns, trusting the LSM to be durable there.
+     * Entries that write nothing still move that index: a no-op, a delete of an absent key, a failed compare and set, a
+     * retry. So a checkpoint with an empty memtable must still commit the new position. A store that skipped the flush
+     * because it had no data to write would reopen behind a log that no longer holds the entries in between, and on
+     * restart Raft would install the log's snapshot image, which the LSM leaves empty, over every key.
+     */
+    @Test
+    public void aCheckpointWithNothingToFlushStillRecordsItsPosition() throws IOException {
+        java.nio.file.Path dir = Files.createTempDirectory("raftkv-sm");
+        try (LsmStateMachine lsm = new LsmStateMachine(new RealDisk(dir), LsmStore.Options.defaults())) {
+            lsm.apply(1, 1, KvStateMachine.put(0, 0, "k", b("v")));
+            lsm.checkpoint(1, 1);
+            Check.equal(1L, lsm.durableIndex(), "durable after the first checkpoint");
+            // Index 2 is a new leader's no-op, which Raft does not hand to the state machine at all.
+            lsm.apply(3, 2, KvStateMachine.delete(0, 0, "absent")); // writes nothing either
+            lsm.checkpoint(3, 2);
+            Check.equal(3L, lsm.durableIndex(), "a checkpoint over entries that wrote nothing is durable");
+            Check.equal(2L, lsm.durableTerm(), "with the term of its index");
+        }
+        try (LsmStateMachine reopened = new LsmStateMachine(new RealDisk(dir), LsmStore.Options.defaults())) {
+            Check.equal(3L, reopened.durableIndex(), "position after reopening");
+            Check.equal("v", new String(reopened.get("k"), StandardCharsets.UTF_8), "data after reopening");
+        }
+    }
+
     private static <M extends StateMachine & KvStore> void checkKeyCount(M kv) {
         long i = 0;
         kv.apply(++i, 1, KvStateMachine.put(0, 0, "a", b("1")));
