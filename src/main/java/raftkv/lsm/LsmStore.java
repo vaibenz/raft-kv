@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 import raftkv.io.Disk;
 
 /**
@@ -229,6 +230,21 @@ public final class LsmStore implements AutoCloseable {
             if (!e.isTombstone()) out.add(e);
         }
         return out;
+    }
+
+    /**
+     * Counts the live keys that pass the filter, newest version of each key, tombstones removed. It streams through the
+     * tables a block at a time, where {@link #liveEntries} holds every entry in memory at once: counting a store's keys
+     * on open that way needed a heap larger than the data, so a node with more data than heap could not restart.
+     */
+    public synchronized int countLive(Predicate<byte[]> keyFilter) {
+        int n = 0;
+        Iterator<Entry> it = merged(true);
+        while (it.hasNext()) {
+            Entry e = it.next();
+            if (!e.isTombstone() && keyFilter.test(e.key())) n++;
+        }
+        return n;
     }
 
     private Iterator<Entry> merged(boolean includeMemtable) {

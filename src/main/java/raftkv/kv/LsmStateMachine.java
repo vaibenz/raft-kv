@@ -56,9 +56,7 @@ public final class LsmStateMachine implements StateMachine, KvStore, AutoCloseab
     }
 
     private int countDataKeys() {
-        int n = 0;
-        for (Entry e : store.liveEntries()) if (e.key()[0] == DATA) n++;
-        return n;
+        return store.countLive(key -> key[0] == DATA); // streamed: the data set need not fit in the heap
     }
 
     public LsmStore store() {
