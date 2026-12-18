@@ -116,6 +116,7 @@ public final class TcpTransport implements Transport {
      * <p>A connection whose first message is not from a configured peer is closed at once. It used to be kept, with
      * the timeout above between reads, so a sender that named an unknown node and wrote a message every few seconds
      * held its socket and thread forever, and opening many such connections used up the descriptors all the same.
+     * A later message that names a different sender than the first also closes the connection, undelivered.
      */
     private void readLoop(Socket s) {
         String peer = null;
@@ -129,6 +130,11 @@ public final class TcpTransport implements Transport {
                     peer = m.from();
                     s.setSoTimeout(0); // a peer's connection may idle: a follower's peers often have nothing to send
                     closeQuietly(latestInbound.put(peer, s));
+                } else if (!peer.equals(m.from())) {
+                    // A connection carries one peer's messages. One that named b and then wrote as c used to be served
+                    // as both, outside the bookkeeping above: c's own reconnects never closed it, so it kept speaking
+                    // for c after c's real connection replaced its previous one.
+                    return;
                 }
                 inbound.accept(m);
             }

@@ -563,6 +563,37 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * A connection belongs to the peer its first message names. One that then wrote as another peer used to have
+     * those messages delivered too, outside the one connection per peer bookkeeping, so it is closed undelivered.
+     */
+    @Test
+    public void aConnectionThatSwitchesSenderIsClosed() throws Exception {
+        Map<String, java.net.InetSocketAddress> addrs = Map.of(
+                "a", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                "b", new java.net.InetSocketAddress("127.0.0.1", freePort()),
+                "c", new java.net.InetSocketAddress("127.0.0.1", freePort()));
+        java.util.concurrent.BlockingQueue<raftkv.core.Message> got = new java.util.concurrent.LinkedBlockingQueue<>();
+        TcpTransport a = new TcpTransport("a", addrs.get("a"), addrs, got::add);
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", addrs.get("a").getPort())) {
+            writeFrame(s, new raftkv.core.Message.RequestVote(1, "b", 0, 0, true));
+            raftkv.core.Message first = got.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+            Check.isTrue(first != null && first.from().equals("b"), "b's message delivered: " + first);
+            writeFrame(s, new raftkv.core.Message.RequestVote(2, "c", 0, 0, true));
+            s.setSoTimeout(TcpTransport.FIRST_MESSAGE_TIMEOUT_MS / 2);
+            try {
+                Check.equal(-1, s.getInputStream().read(), "connection closed by a");
+            } catch (java.net.SocketTimeoutException e) {
+                throw new AssertionError("a connection that switched from b to c is still open");
+            } catch (java.net.SocketException reset) {
+                // closed by a: fine
+            }
+            Check.isTrue(got.isEmpty(), "a message naming c delivered over b's connection: " + got);
+        } finally {
+            a.close();
+        }
+    }
+
     private static void writeFrame(java.net.Socket s, raftkv.core.Message m) throws IOException {
         byte[] frame = raftkv.transport.Codec.encode(m);
         java.io.DataOutputStream out = new java.io.DataOutputStream(s.getOutputStream());
