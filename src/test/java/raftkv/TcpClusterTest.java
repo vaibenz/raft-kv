@@ -55,7 +55,8 @@ public class TcpClusterTest {
                 "n1=a/b:1:2", "n1=user@a:1:2",
                 "n1=a:1:2,n2=a:1:3", // two nodes on one Raft port: one node's traffic reaches the other
                 "n1=a:1:2,n2=A:3:2", // the same HTTP endpoint (host names are case insensitive)
-                "n1=a:1:2,n2=a:2:3"}) { // one node's Raft port is another's HTTP port
+                "n1=a:1:2,n2=a:2:3", // one node's Raft port is another's HTTP port
+                "n1=a:1:2,n2=b:3:4,", "n1=a:1:2,,n2=b:3:4", ",n1=a:1:2"}) { // an empty entry: a node left out
             try {
                 KvServer.parseCluster(bad);
                 throw new AssertionError("accepted " + bad);

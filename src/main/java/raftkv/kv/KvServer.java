@@ -521,12 +521,14 @@ public final class KvServer implements AutoCloseable {
      * ArrayIndexOutOfBoundsException. Ids are letters, digits, '.', '_' and '-': an id goes into the /status JSON
      * as is, and "n1 = host:..." used to give the id "n1 " and the host " host", which never resolves. No two
      * nodes may share a host and port (Raft or HTTP): a copy pasted entry such as n3=h:7002:8003 next to
-     * n2=h:7002:8002 sent n3's Raft traffic to n2, and the second node to start failed to bind.
+     * n2=h:7002:8002 sent n3's Raft traffic to n2, and the second node to start failed to bind. An empty entry is
+     * refused wherever it is: split(",") dropped trailing ones, so "n1=...,n2=...," from a list built as
+     * "$N1,$N2,$N3" with N3 unset started a node that believed in a two node cluster, while ",n1=..." was refused.
      */
     public static Map<String, NodeAddress> parseCluster(String spec) {
         Map<String, NodeAddress> m = new LinkedHashMap<>();
         Map<String, String> endpoints = new java.util.HashMap<>(); // "host:port" -> the node that uses it
-        for (String part : spec.split(",")) {
+        for (String part : spec.split(",", -1)) {
             String entry = part.trim();
             String[] kv = entry.split("=", 2);
             String[] hp = kv.length == 2 ? kv[1].split(":", -1) : new String[0];
