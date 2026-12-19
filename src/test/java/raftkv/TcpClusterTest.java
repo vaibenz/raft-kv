@@ -221,6 +221,36 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * The other half: data/sm still there, data/raft gone. The node used to start on a fresh log at term 0 with no
+     * vote, so it could vote twice in one term and had forgotten every entry it acknowledged after its last flush.
+     */
+    @Test
+    public void refusesLsmTablesWhoseRaftLogIsGone() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-raftgone").toRealPath();
+        RaftConfig compactOften = new RaftConfig(150, 300, 50, 512, 5);
+        try (KvServer s = new KvServer("n1", cluster, dir, compactOften, "lsm")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            for (int i = 0; i < 12; i++) Check.equal(200, call("PUT", port, "/kv/k" + i, "v" + i).statusCode(), "put k" + i);
+            Check.eventually(() -> s.node().status().snapshotIndex() > 0, 5000, "lsm flushed and log compacted");
+        }
+        try (var files = Files.walk(dir.resolve("raft"))) {
+            for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) Files.delete(p);
+        }
+        long before = openFilesUnder(dir);
+        try {
+            new KvServer("n1", cluster, dir, compactOften, "lsm").close();
+            throw new AssertionError("started with LSM tables but no Raft log, term or vote");
+        } catch (IOException expected) {
+            Check.isTrue(expected.getMessage().contains("no term or vote"), "says why: " + expected.getMessage());
+        }
+        if (before >= 0) Check.equal(before, openFilesUnder(dir), "files left open by the refused start");
+        Check.isTrue(Files.exists(dir.resolve("sm")), "the tables are kept, so data/raft can still be restored");
+    }
+
     @Test
     public void refusesUnknownOrIncompleteOptions() {
         Map<String, String> ok = KvServer.parseOptions(new String[] {"--id", "n1", "--cluster", "n1=a:1:2", "--data", "d"});

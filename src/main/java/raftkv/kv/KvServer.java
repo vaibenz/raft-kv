@@ -115,6 +115,19 @@ public final class KvServer implements AutoCloseable {
                     + " into LSM tables that are not here (started with --engine " + engine
                     + ", or " + dataDir.resolve("sm") + " was removed): refusing to start without that data");
         }
+        // The other way round: LSM tables that hold applied writes prove this node has voted and acknowledged log
+        // entries, and a node that applied anything has a term of at least 1 on disk. With data/raft removed (or
+        // its meta file), FileStorage made a fresh log at term 0, recover() moved its start up to the tables' index,
+        // and the node rejoined with its vote and every entry it acknowledged past that index forgotten: it could
+        // vote a second time in a term it had voted in, and an entry committed with its acknowledgement could be
+        // lost. Refused, so the operator restores data/raft or wipes the whole node.
+        if (storage.term() == 0 && machine.durableIndex() > 0) {
+            long applied = machine.durableIndex();
+            closeStores();
+            throw new IOException(dataDir.resolve("sm") + " holds writes applied up to index " + applied
+                    + ", but the Raft log in " + dataDir.resolve("raft")
+                    + " has no term or vote (was it removed?): refusing to start with its votes and log forgotten");
+        }
         try {
             Map<String, InetSocketAddress> raftAddrs = new LinkedHashMap<>();
             cluster.forEach((nid, a) -> raftAddrs.put(nid, new InetSocketAddress(a.host(), a.raftPort())));
