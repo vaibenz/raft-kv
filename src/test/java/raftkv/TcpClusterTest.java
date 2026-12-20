@@ -321,6 +321,32 @@ public class TcpClusterTest {
     }
 
     /**
+     * A node that knows no leader cannot redirect, so every request it cannot serve must be told to come back: 503
+     * with Retry-After, never a 307 with no Location, a 500 or a dropped connection, which a client would take as the
+     * node being broken rather than the cluster electing. Only n1 of three runs here, so no election can succeed and
+     * n1 stays without a leader however long it waits; the requests go out after its first elections have failed.
+     */
+    @Test
+    public void aNodeWithNoLeaderAnswers503WithRetryAfter() throws Exception {
+        Map<String, NodeAddress> cluster = new LinkedHashMap<>();
+        for (String id : new String[] {"n1", "n2", "n3"}) cluster.put(id, new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-noleader");
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.sleep(700); // a few election timeouts: n1 has tried and failed to find a majority
+            Check.isTrue(s.node().status().leaderId() == null, "no leader known");
+            int port = cluster.get("n1").httpPort();
+            for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+                HttpResponse<String> r = call(method, port, "/kv/x", method.equals("PUT") ? "v" : null, 7, 1);
+                Check.equal(503, r.statusCode(), method + " with no leader");
+                Check.equal("1", r.headers().firstValue("Retry-After").orElse(""), method + " says when to retry");
+                Check.isTrue(r.headers().firstValue("Location").isEmpty(), method + " names no leader to go to");
+            }
+            Check.equal(0, s.store().size(), "nothing was written");
+        }
+    }
+
+    /**
      * A stored value went out with no Content-Type, so a browser opening the key sniffed "<script>" in it as HTML and
      * ran it on the node's origin. Values are now bytes, messages plain text, and nosniff tells browsers to keep it so.
      */
