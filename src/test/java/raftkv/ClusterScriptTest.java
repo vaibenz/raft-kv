@@ -24,10 +24,16 @@ public class ClusterScriptTest {
 
     /** Runs the script with {@code bin}, if given, first on the PATH, so its programs stand in for the real ones. */
     private static int run(Path root, Path bin, String... args) throws Exception {
+        return run(root, bin, java.util.Map.of(), args);
+    }
+
+    /** As above, with {@code env} added to the script's environment. */
+    private static int run(Path root, Path bin, java.util.Map<String, String> env, String... args) throws Exception {
         List<String> cmd = new ArrayList<>(List.of("bash", root.resolve("scripts/cluster.sh").toString()));
         cmd.addAll(List.of(args));
         ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         if (bin != null) pb.environment().put("PATH", bin + java.io.File.pathSeparator + System.getenv("PATH"));
+        pb.environment().putAll(env);
         Process p = pb.start();
         Check.isTrue(p.waitFor(10, TimeUnit.SECONDS), "cluster.sh " + String.join(" ", args) + " finished");
         return p.exitValue();
@@ -117,6 +123,60 @@ public class ClusterScriptTest {
             Check.isTrue(!Files.exists(root.resolve("data/n2.pid")), "no pid file for the node that exited");
         } finally {
             other.stop(0);
+            try (var files = Files.walk(root)) {
+                for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) {
+                    try {
+                        Files.delete(p);
+                    } catch (IOException ignored) {
+                        // best effort
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The script asks each node's own HTTP port on 127.0.0.1, which must never go through a proxy. curl takes
+     * http_proxy from the environment for 127.0.0.1 too, so on a machine with a proxy set (many company laptops and
+     * CI runners) every node that started cleanly was reported as not answering after 15 s, and "status" showed the
+     * proxy's error page or "down" for a healthy cluster. Here n3 answers on its port while http_proxy points at a
+     * port nobody listens on. Skipped where curl is missing or n3's port is already in use.
+     */
+    @Test
+    public void aNodeIsReachedDirectlyEvenWithAProxySet() throws Exception {
+        if (!have("bash") || !have("ps") || !have("curl")) return;
+        com.sun.net.httpserver.HttpServer n3;
+        try {
+            n3 = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 8003), 8);
+        } catch (java.net.BindException inUse) {
+            return;
+        }
+        n3.createContext("/status", ex -> {
+            byte[] body = "{\"id\":\"n3\",\"role\":\"FOLLOWER\"}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, body.length);
+            try (ex; var out = ex.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        n3.start();
+        Path root = Files.createTempDirectory("raftkv-script");
+        Files.createDirectories(root.resolve("scripts"));
+        Files.createDirectories(root.resolve("data"));
+        Files.createDirectories(root.resolve("bin"));
+        Files.copy(Path.of("scripts/cluster.sh"), root.resolve("scripts/cluster.sh"));
+        Path fakeJava = root.resolve("bin/java"); // stays up, as a node does; its port is served by n3 above
+        Files.writeString(fakeJava, "#!/bin/sh\nexec sleep 30\n");
+        Check.isTrue(fakeJava.toFile().setExecutable(true), "stand in java is executable");
+        java.util.Map<String, String> proxy = new java.util.HashMap<>();
+        for (String name : List.of("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")) proxy.put(name, "http://127.0.0.1:9");
+        proxy.put("no_proxy", "");
+        proxy.put("NO_PROXY", "");
+        try {
+            Check.equal(0, run(root, root.resolve("bin"), proxy, "restart", "n3"), "restart of a node that answers");
+        } finally {
+            n3.stop(0);
+            Path pid = root.resolve("data/n3.pid");
+            if (Files.exists(pid)) ProcessHandle.of(Long.parseLong(Files.readString(pid).trim())).ifPresent(ProcessHandle::destroyForcibly);
             try (var files = Files.walk(root)) {
                 for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) {
                     try {

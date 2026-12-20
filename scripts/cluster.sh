@@ -49,6 +49,9 @@ await_exit() {
 # was forked, so a node that exited a second later (its port taken by another program, a damaged data directory)
 # looked started, and only showed up as "down" in status with the reason left in its log. The answer must be this
 # node's own /status: when another program holds the port (the very reason a node exits), that program answers too.
+#
+# Every curl here passes --noproxy '*': curl sends even 127.0.0.1 through http_proxy when one is set, so on a machine
+# with a proxy every node used to be reported as not answering, and "status" showed the proxy's error for each one.
 start_node() {
   local id=$1 pid i body
   pid=$(node_pid "$id")
@@ -66,7 +69,7 @@ start_node() {
       grep -v -e '^Picked up' -e '^[[:space:]]*at ' "data/$id.log" | tail -n 3 | sed 's/^/  /' >&2
       return 2
     fi
-    body=$(curl -s --max-time 1 "http://127.0.0.1:800${id#n}/status" || true)
+    body=$(curl -s --noproxy '*' --max-time 1 "http://127.0.0.1:800${id#n}/status" || true)
     if [[ "$body" == *"\"id\":\"$id\""* ]]; then
       echo "started $id (pid $pid)"
       return 0
@@ -91,7 +94,7 @@ case "${1:-}" in
   status)
     for i in 1 2 3 4 5; do
       printf "n%s  " "$i"
-      curl -s --max-time 1 "http://127.0.0.1:800$i/status" || echo "down"
+      curl -s --noproxy '*' --max-time 1 "http://127.0.0.1:800$i/status" || echo "down"
     done
     ;;
   kill)
