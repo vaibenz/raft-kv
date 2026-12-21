@@ -445,6 +445,55 @@ public class RaftTest {
     }
 
     /**
+     * A leader refuses every PreVote: it is the live leader the probe asks about. A follower that stops getting the
+     * leader's heartbeats (a one way link failure, a long pause) while its log is still up to date probes the others;
+     * in three nodes the leader's grant plus its own make a majority, and the term 2 election that follows deposes a
+     * healthy leader, the disruption PreVote exists to prevent. Only the role check in the leaderAlive test refuses
+     * it, since a leader never hears from a leader; removed, every test and the simulator seeds in make test still
+     * passed. Here n1 grants n3's up to date probe while a candidate, and refuses the same probe once it leads.
+     */
+    @Test
+    public void aLeaderRefusesAPreVoteFromAnUpToDateFollower() {
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // PreVote round
+        long round = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+        n1.receive(new Message.VoteReply(0, "n2", true, true, round));
+        loop.drain();
+        Check.equal(RaftNode.Role.CANDIDATE, n1.status().role(), "n1 stands for election in term 1");
+
+        sent.clear();
+        n1.receive(new Message.RequestVote(2, "n3", storage.lastIndex(), storage.lastTerm(), true, 7));
+        loop.drain();
+        Check.isTrue(sent.stream().anyMatch(m -> m instanceof Message.VoteReply vr && vr.preVote() && vr.granted()),
+                "a candidate that knows no leader grants the probe");
+
+        n1.receive(new Message.VoteReply(1, "n2", true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term 1");
+        sent.clear();
+        n1.receive(new Message.RequestVote(2, "n3", storage.lastIndex(), storage.lastTerm(), true, 8));
+        loop.drain();
+        Check.isTrue(sent.stream().anyMatch(m -> m instanceof Message.VoteReply vr && vr.preVote() && !vr.granted()),
+                "the leader answered the probe with a refusal");
+        Check.isTrue(sent.stream().noneMatch(m -> m instanceof Message.VoteReply vr && vr.granted()),
+                "the leader granted a PreVote against itself");
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 still leads");
+        Check.equal(1L, storage.term(), "term unchanged");
+        n1.stop();
+    }
+
+    /**
      * A vote counts only in the term it was granted in. Here n2's grant of n1's term 1 candidacy arrives after that
      * election timed out and n1 is a candidate in term 2, which n2 may since have voted for someone else in. Counted,
      * it would make n1 leader of term 2 next to that other candidate: two leaders in one term, the first thing Raft
