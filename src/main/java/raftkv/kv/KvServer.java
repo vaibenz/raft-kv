@@ -220,7 +220,8 @@ public final class KvServer implements AutoCloseable {
         try {
             serveKv(ex);
         } catch (NotLeaderException e) {
-            redirect(ex, e.leaderHint());
+            if (node.isRunning()) redirect(ex, e.leaderHint());
+            else replyStopped(ex);
         } catch (TimeoutException e) {
             reply(ex, 503, "timed out waiting for the cluster\n");
         } catch (NumberFormatException e) {
@@ -340,6 +341,10 @@ public final class KvServer implements AutoCloseable {
                 reply(ex, 405, "method not allowed\n");
                 return;
             }
+            if (!node.isRunning()) {
+                replyStopped(ex);
+                return;
+            }
             RaftNode.Status s = node.status();
             String json = String.format(
                     "{\"id\":\"%s\",\"role\":\"%s\",\"term\":%d,\"leader\":%s,\"commitIndex\":%d,"
@@ -349,6 +354,16 @@ public final class KvServer implements AutoCloseable {
             ex.getResponseHeaders().set("Content-Type", "application/json");
             reply(ex, 200, json);
         }
+    }
+
+    /**
+     * The node stopped itself after a storage failure (see RaftNode.safely) while the process and its HTTP port live
+     * on. It used to answer every request 503 "no leader elected yet" with Retry-After: 1, so a client pointed at it
+     * retried forever, and /status 200 with the role it last had, so a node that died as leader still read LEADER next
+     * to the real one. Retrying here cannot help, so there is no Retry-After, and /status is no longer a healthy 200.
+     */
+    private void replyStopped(HttpExchange ex) throws IOException {
+        reply(ex, 503, "node " + id + " has stopped after a storage failure, see its log; use another node\n");
     }
 
     private void redirect(HttpExchange ex, String leader) throws IOException {

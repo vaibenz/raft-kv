@@ -347,6 +347,38 @@ public class TcpClusterTest {
     }
 
     /**
+     * A node whose storage fails stops itself (fail stop), but its HTTP port stays open. It used to go on answering
+     * /status 200 with the role it last had, LEADER here, next to the real leader, and every request 503 "no leader
+     * elected yet" with Retry-After: 1, so a client pointed at it retried forever. Here the raft directory goes away
+     * under a running leader: the open log still takes appends, but the first compaction cannot write its snapshot.
+     */
+    @Test
+    public void aNodeStoppedByAStorageFailureSaysSoInsteadOfAskingForRetries() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-failstop").toRealPath();
+        RaftConfig compactOften = new RaftConfig(150, 300, 50, 512, 5);
+        try (KvServer s = new KvServer("n1", cluster, dir, compactOften, "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            try (var files = Files.walk(dir.resolve("raft"))) {
+                for (Path p : (Iterable<Path>) files.sorted(java.util.Comparator.reverseOrder())::iterator) Files.delete(p);
+            }
+            for (int i = 0; i < 20 && s.node().isRunning(); i++) call("PUT", port, "/kv/k" + i, "v");
+            Check.isTrue(!s.node().isRunning(), "the node stopped itself on the failed snapshot write");
+            for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+                HttpResponse<String> r = call(method, port, "/kv/x", method.equals("PUT") ? "v" : null);
+                Check.equal(503, r.statusCode(), method + " on a stopped node");
+                Check.isTrue(r.headers().firstValue("Retry-After").isEmpty(), method + " does not ask to retry here");
+                if (!method.equals("HEAD")) Check.isTrue(r.body().contains("storage failure"), method + ": " + r.body());
+            }
+            HttpResponse<String> r = call("GET", port, "/status", null);
+            Check.equal(503, r.statusCode(), "/status of a stopped node");
+            Check.isTrue(r.body().contains("storage failure") && !r.body().contains("LEADER"), "/status: " + r.body());
+        }
+    }
+
+    /**
      * A stored value went out with no Content-Type, so a browser opening the key sniffed "<script>" in it as HTML and
      * ran it on the node's origin. Values are now bytes, messages plain text, and nosniff tells browsers to keep it so.
      */
