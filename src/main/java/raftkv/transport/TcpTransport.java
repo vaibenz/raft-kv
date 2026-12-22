@@ -60,8 +60,15 @@ public final class TcpTransport implements Transport {
         this.selfId = selfId;
         this.inbound = inbound;
         this.server = new ServerSocket();
-        server.setReuseAddress(true);
-        server.bind(bind);
+        try {
+            server.setReuseAddress(true);
+            server.bind(bind);
+        } catch (IOException | RuntimeException e) {
+            // Such as the Raft port being taken. The socket was already open, and nobody else holds it to close it:
+            // every failed start used to leave one more descriptor behind until a garbage collection found it.
+            server.close();
+            throw e;
+        }
         peerAddresses.forEach((id, addr) -> {
             if (!id.equals(selfId)) peers.put(id, new Peer(addr));
         });

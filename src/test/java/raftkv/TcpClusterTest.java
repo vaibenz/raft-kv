@@ -516,6 +516,36 @@ public class TcpClusterTest {
         }
     }
 
+    /**
+     * A transport that cannot bind its Raft port (another program has it) closes the socket it had opened for it.
+     * It used to stay open until a garbage collection, so a node retried on a taken port used up descriptors.
+     */
+    @Test
+    public void aTransportThatCannotBindLeavesNoSocketOpen() throws Exception {
+        Path fds = Path.of("/proc/self/fd");
+        if (!Files.isDirectory(fds)) return;
+        try (ServerSocket taken = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
+            java.net.InetSocketAddress bind = new java.net.InetSocketAddress("127.0.0.1", taken.getLocalPort());
+            long before;
+            try (var list = Files.list(fds)) {
+                before = list.count();
+            }
+            for (int i = 0; i < 50; i++) {
+                try {
+                    new TcpTransport("a", bind, Map.of(), m -> {}).close();
+                    throw new AssertionError("bound a port that is taken");
+                } catch (java.net.BindException expected) {
+                    // refused
+                }
+            }
+            long after;
+            try (var list = Files.list(fds)) {
+                after = list.count();
+            }
+            Check.isTrue(after - before < 10, "50 failed binds left " + (after - before) + " descriptors open");
+        }
+    }
+
     @Test
     public void anOversizedMessageIsNeverPutOnTheWire() throws Exception {
         // b is a bare socket, so the test sees exactly which frames a writes. A frame over the cap would make a
