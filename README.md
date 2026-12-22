@@ -100,14 +100,14 @@ A test suite that never fails proves nothing, so each safety rule can be switche
 
 | Mutation | What goes wrong | Caught |
 |---|---|---|
-| `read-without-quorum` | a deposed leader serves a stale read | seed 5 |
+| `read-without-quorum` | a deposed leader serves a stale read | seed 10 |
 | `ack-before-sync` | a follower acknowledges an entry it then loses in a crash | seed 1 |
-| `no-election-restriction` | a leader without the committed entries overwrites them | seed 2 |
+| `no-election-restriction` | a leader without the committed entries overwrites them | seed 1 |
 | `skip-dir-fsync` | a crash undoes a rename and a node forgets its vote | seed 1 |
-| `skip-sst-fsync` | the LSM commits a table whose data never reached the disk | seed 2 |
-| `commit-old-term` | the Figure 8 scenario from the Raft paper | seed 2275 |
+| `skip-sst-fsync` | the LSM commits a table whose data never reached the disk | seed 7 |
+| `commit-old-term` | the Figure 8 scenario from the Raft paper | seed 16149 |
 
-The Figure 8 result was the most interesting one. With the leader's no-op still in place, the bug needs a new leader to commit an old entry and then crash before its own no-op reaches a majority. Random faults did not find it in 6,000 seeds. It took a nemesis that crashes freshly elected leaders, plus a buggify site that delays the no-op (legal, since the no-op is only an optimisation), and even then it shows up about once in 3,000 runs. More on that in the [design notes](docs/DESIGN.md).
+The Figure 8 result was the most interesting one. With the leader's no-op still in place, the bug needs a new leader to commit an old entry and then crash before its own no-op reaches a majority. Random faults did not find it in 6,000 seeds. It took a nemesis that crashes freshly elected leaders, plus a buggify site that delays the no-op (legal, since the no-op is only an optimisation), and even then it shows up 3 times in 20,000 runs. More on that in the [design notes](docs/DESIGN.md).
 
 ## Benchmarks
 

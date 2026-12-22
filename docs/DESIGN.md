@@ -81,16 +81,16 @@ A failing seed replays the identical run, event for event. `SimTest.sameSeedRepl
 
 | Planted bug | What breaks | First caught at |
 |---|---|---|
-| `READ_WITHOUT_QUORUM` | a deposed leader serves a stale read | seed 5 |
+| `READ_WITHOUT_QUORUM` | a deposed leader serves a stale read | seed 10 |
 | `ACK_BEFORE_SYNC` | a crashed follower forgets an entry it acknowledged | seed 1 |
-| `NO_ELECTION_RESTRICTION` | a leader without committed entries overwrites them | seed 2 |
+| `NO_ELECTION_RESTRICTION` | a leader without committed entries overwrites them | seed 1 |
 | `SKIP_DIR_FSYNC` | a crash undoes a rename, and a node forgets its vote | seed 1 |
-| `SKIP_SST_FSYNC` | the LSM manifest names a table whose data never reached disk | seed 2 |
-| `COMMIT_OLD_TERM` | the Figure 8 scenario: a "committed" entry is later overwritten | seed 2275 |
+| `SKIP_SST_FSYNC` | the LSM manifest names a table whose data never reached disk | seed 7 |
+| `COMMIT_OLD_TERM` | the Figure 8 scenario: a "committed" entry is later overwritten | seed 16149 |
 
 The last row was the most interesting result. With the old term commit rule removed but the leader's no-op still appended on election, the bug needs a new leader to commit an old entry *and* crash before its own no-op reaches a majority. The no-op closes almost all of that window, which is defence in depth working as intended.
 
-Random faults did not find it in 6,000 seeds. Two additions did. First, a nemesis that crashes leaders moments after they win. Second, a buggify site that delays the no-op. That is legal behaviour, because the no-op is an optimisation for commit latency and ReadIndex, not a safety rule, and with the commit rule intact the simulator still passes every seed. With both in place the simulator finds Figure 8 at seed 2275, about once in 3,000 runs. That rarity is the real lesson: a bug this narrow would almost never show up in ordinary testing, and it would cost committed data when it did.
+Random faults did not find it in 6,000 seeds. Two additions did. First, a nemesis that crashes leaders moments after they win. Second, a buggify site that delays the no-op. That is legal behaviour, because the no-op is an optimisation for commit latency and ReadIndex, not a safety rule, and with the commit rule intact the simulator still passes every seed. With both in place the simulator finds Figure 8 at seed 16149, 3 times in 20,000 runs. That rarity is the real lesson: a bug this narrow would almost never show up in ordinary testing, and it would cost committed data when it did.
 
 ## 7. Known limits
 

@@ -35,13 +35,15 @@ sim: out/test/.built
 	$(JAVA) -ea -Dsim.seeds=$(SEEDS) -Dsim.duration=$(DURATION) $(if $(SEED),-Dseed=$(SEED)) \
 		$(if $(MUTATION),-Draftkv.mutation=$(MUTATION)) -cp out/main:out/test raftkv.sim.SimRunner
 
-# Mutation testing: each planted protocol bug must be caught by the simulator.
+# Mutation testing: each planted protocol bug must be caught by the simulator, or the target fails.
+# The runner's exit status is kept before its output is filtered: a pipeline's status is its last command's, so
+# piping it through grep and sed made the target pass, CI included, with a mutation NOT caught.
 mutations: out/test/.built
-	@for m in read-without-quorum ack-before-sync no-election-restriction skip-dir-fsync skip-sst-fsync; do \
-		$(JAVA) -Draftkv.mutation=$$m -Dsim.seeds=300 -cp out/main:out/test raftkv.sim.SimRunner 2>/dev/null \
-			| grep -E "mutation (caught|NOT)" | sed "s/^/$$m: /" || exit 1; done
-	@$(JAVA) -Draftkv.mutation=commit-old-term -Dsim.seeds=3000 -cp out/main:out/test raftkv.sim.SimRunner \
-		2>/dev/null | grep -E "mutation (caught|NOT)" | sed "s/^/commit-old-term: /"
+	@status=0; for m in read-without-quorum:300 ack-before-sync:300 no-election-restriction:300 skip-dir-fsync:300 \
+			skip-sst-fsync:300 commit-old-term:20000; do \
+		out=$$($(JAVA) -Draftkv.mutation=$${m%:*} -Dsim.seeds=$${m#*:} -cp out/main:out/test raftkv.sim.SimRunner \
+			2>/dev/null) || status=1; \
+		echo "$$out" | grep -E "mutation (caught|NOT)" | sed "s/^/$${m%:*}: /"; done; exit $$status
 
 bench: out/main/.built
 	$(JAVA) -cp out/main raftkv.tools.Bench 5 64 10
