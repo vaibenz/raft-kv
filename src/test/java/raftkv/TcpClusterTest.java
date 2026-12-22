@@ -314,6 +314,14 @@ public class TcpClusterTest {
             Check.equal(200, call("HEAD", port, "/status", null).statusCode(), "HEAD /status");
             Check.equal("hello", call("GET", port, "/kv/greeting", null).body(), "GET still sends the value");
 
+            // An empty value has a length too: GET says 0, and HEAD must say the same rather than leave it out.
+            Check.equal(200, call("PUT", port, "/kv/empty", "").statusCode(), "put an empty value");
+            Check.equal("0", call("GET", port, "/kv/empty", null).headers().firstValue("Content-Length").orElse(""),
+                    "GET of an empty value");
+            r = call("HEAD", port, "/kv/empty", null);
+            Check.equal(200, r.statusCode(), "HEAD of a key with an empty value");
+            Check.equal("0", r.headers().firstValue("Content-Length").orElse(""), "the length GET sends for it");
+
             r = call("PATCH", port, "/kv/greeting", "x");
             Check.equal(405, r.statusCode(), "PATCH");
             Check.equal("GET, HEAD, PUT, DELETE", r.headers().firstValue("Allow").orElse(""), "Allow names HEAD");

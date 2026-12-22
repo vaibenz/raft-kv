@@ -525,12 +525,13 @@ public final class KvServer implements AutoCloseable {
     /**
      * A HEAD exchange gets the headers GET would get, Content-Length included, and no body (RFC 9110 section 9.3.2).
      * The JDK server must be given -1 for HEAD, or it logs a warning and drops the length, so the header is set here.
+     * That includes a length of 0: GET of an empty value says "Content-Length: 0", and HEAD used to send no length.
      */
     private static void reply(HttpExchange ex, int status, byte[] body) throws IOException {
         drainBody(ex);
         ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff"); // the type above is the only one to use
         if (ex.getRequestMethod().equals("HEAD")) {
-            if (body.length > 0) ex.getResponseHeaders().set("Content-Length", Integer.toString(body.length));
+            ex.getResponseHeaders().set("Content-Length", Integer.toString(body.length));
             ex.sendResponseHeaders(status, -1);
             return;
         }
