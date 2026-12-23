@@ -127,6 +127,42 @@ public class RaftTest {
         }
     }
 
+    /**
+     * A leader that learns of a newer term fails the writes and reads it was still holding at once, so a client is
+     * sent on to the new leader instead of waiting out its timeout. The write would also fail once the node applied
+     * another entry at its index, but a node that stays cut off never does, and a read is only ever answered by a
+     * leader: with the step down not failing them, both hung on this node for as long as it stayed apart.
+     */
+    @Test
+    public void aDeposedLeaderFailsItsPendingWritesAndReadsAtOnce() throws Exception {
+        try (Cluster c = new Cluster(3, 17)) {
+            RaftNode old = c.awaitLeader(2000);
+            c.put("k", "v", 1, 1, 2000);
+            List<String> others = c.ids.stream().filter(id -> !id.equals(old.id())).toList();
+            for (String id : others) c.crash(id); // alone, it keeps believing it leads but can commit nothing
+            CompletableFuture<byte[]> write = old.propose(KvStateMachine.put(9, 1, "lost", "never".getBytes()));
+            CompletableFuture<Void> read = old.readBarrier();
+            Check.sleep(100);
+            Check.isTrue(!write.isDone() && !read.isDone(), "nothing can be confirmed without a quorum");
+
+            // A heartbeat from a newer term, as a new leader elected on the other side would send.
+            long term = old.status().term();
+            Transport late = c.net.factory().connect("late", m -> {});
+            late.send(old.id(), new Message.AppendEntries(term + 1, others.get(0), 0, 0, List.of(), 0, 1));
+            late.close();
+            Check.eventually(() -> old.status().role() == RaftNode.Role.FOLLOWER, 1000, "the old leader stepped down");
+            Check.eventually(() -> write.isDone() && read.isDone(), 1000, "pending write and read answered");
+            for (CompletableFuture<?> f : List.of(write, read)) {
+                try {
+                    f.get();
+                    throw new AssertionError("a deposed leader confirmed a request it never committed");
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Check.isTrue(e.getCause() instanceof NotLeaderException, "failed as not leader: " + e.getCause());
+                }
+            }
+        }
+    }
+
     @Test
     public void deposedLeaderCannotServeStaleReads() throws Exception {
         try (Cluster c = new Cluster(5, 5)) {
