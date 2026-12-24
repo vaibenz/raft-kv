@@ -230,4 +230,39 @@ public class FileStorageTest {
         Files.write(dir.resolve("meta"), meta);
         expectCorrupt(dir, "meta with a flipped length bit");
     }
+
+    /**
+     * A node killed (kill -9, as cluster.sh kill does) after writing meta.tmp or snapshot.tmp and before renaming it
+     * leaves the whole file behind, and nothing deletes it on open. The next atomic write reuses the name, so it must
+     * empty the file first: written over the old contents, a shorter meta or snapshot kept the tail of the longer one
+     * after its own checksum, and once renamed into place the node refused to start with a "corrupt" file it had just
+     * written. Here the leftovers hold a longer vote and a larger image than what is written next.
+     */
+    @Test
+    public void anAtomicWriteIsNotSpoiledByATempFileLeftBehind() throws IOException {
+        Path other = Files.createTempDirectory("raftkv");
+        try (FileStorage s = new FileStorage(other)) {
+            s.append(List.of(e(1, "a"), e(1, "b")));
+            s.setTermAndVote(2, "a-node-with-a-long-id");
+            s.compact(2, 1, "a much larger snapshot image than the next one".getBytes());
+        }
+        Path dir = Files.createTempDirectory("raftkv");
+        try (FileStorage s = new FileStorage(dir)) {
+            s.append(List.of(e(1, "a"), e(1, "b")));
+            s.sync();
+        }
+        Files.copy(other.resolve("meta"), dir.resolve("meta.tmp"));
+        Files.copy(other.resolve("snapshot"), dir.resolve("snapshot.tmp"));
+        try (FileStorage s = new FileStorage(dir)) {
+            s.setTermAndVote(3, "n2");
+            s.compact(1, 1, "small".getBytes());
+        }
+        try (FileStorage s = new FileStorage(dir)) {
+            Check.equal(3L, s.term(), "term");
+            Check.equal("n2", s.votedFor(), "vote");
+            Check.equal(1L, s.snapshotIndex(), "snapshot index");
+            Check.equal("small", new String(s.snapshotData()), "snapshot image");
+            Check.equal(2L, s.lastIndex(), "log");
+        }
+    }
 }
