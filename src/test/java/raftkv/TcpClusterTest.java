@@ -329,6 +329,49 @@ public class TcpClusterTest {
     }
 
     /**
+     * A request that stops arriving halfway, in its headers or in its body, is dropped once it has taken longer than
+     * {@link KvServer#MAX_REQUEST_SECONDS}. The JDK server's default is to wait for the rest forever, so each such
+     * connection held a socket and a thread for as long as the client liked.
+     */
+    @Test
+    public void aRequestThatStopsHalfwayIsDropped() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-halfway");
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            String[] halves = {"GET /kv/x HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+                    "PUT /kv/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\nab"};
+            java.util.List<java.net.Socket> open = new java.util.ArrayList<>();
+            try {
+                for (String half : halves) {
+                    java.net.Socket c = new java.net.Socket("127.0.0.1", port);
+                    open.add(c);
+                    c.getOutputStream().write(half.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                }
+                long deadline = System.currentTimeMillis() + (KvServer.MAX_REQUEST_SECONDS + 5) * 1000L;
+                for (int i = 0; i < halves.length; i++) {
+                    java.net.Socket c = open.get(i);
+                    c.setSoTimeout((int) Math.max(1, deadline - System.currentTimeMillis()));
+                    try {
+                        Check.equal(-1, c.getInputStream().read(), "nothing is answered to half request " + i);
+                    } catch (java.net.SocketTimeoutException e) {
+                        throw new AssertionError("half request " + i + " still open after "
+                                + (KvServer.MAX_REQUEST_SECONDS + 5) + " s");
+                    } catch (IOException reset) {
+                        // closed with a reset: dropped all the same
+                    }
+                }
+            } finally {
+                for (java.net.Socket c : open) c.close();
+            }
+            Check.equal(null, s.store().get("x"), "the half written value was not stored");
+            Check.equal(200, call("PUT", port, "/kv/x", "whole").statusCode(), "a whole request is still served");
+        }
+    }
+
+    /**
      * A node that knows no leader cannot redirect, so every request it cannot serve must be told to come back: 503
      * with Retry-After, never a 307 with no Location, a 500 or a dropped connection, which a client would take as the
      * node being broken rather than the cluster electing. Only n1 of three runs here, so no election can succeed and

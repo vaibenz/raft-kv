@@ -58,6 +58,22 @@ public final class KvServer implements AutoCloseable {
      */
     public static final int MAX_KEY_BYTES = 1024;
 
+    /**
+     * How long a request may take to arrive, headers and body. The JDK server closes a connection that sends nothing,
+     * but by default never one that has begun a request: a client that sent half its headers, or a Content-Length and
+     * part of the body, and then nothing, held a socket and a thread forever, so anyone who could reach the HTTP port
+     * could use up the node's file descriptors, as the Raft port allowed before its first message timeout. The JDK
+     * reads the setting once, when its first server is created, so it is set here, before any is; an explicit
+     * -Dsun.net.httpserver.maxReqTime wins. The node's own waits on Raft come after the request has arrived.
+     */
+    public static final int MAX_REQUEST_SECONDS = 10;
+
+    static {
+        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
+            System.setProperty("sun.net.httpserver.maxReqTime", Integer.toString(MAX_REQUEST_SECONDS));
+        }
+    }
+
     private final String id;
     private final Map<String, NodeAddress> cluster;
     private final java.nio.channels.FileChannel lock;
