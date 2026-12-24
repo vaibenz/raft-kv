@@ -66,6 +66,43 @@ public class FileStorageTest {
         }
     }
 
+    /**
+     * A torn tail is cut off the file on open, not only skipped in memory. Appends then go where the tail began, and
+     * a tail longer than what is appended next would otherwise stay behind it. A command is client data, so the torn
+     * one can hold the bytes of a whole, well formed record: here it is cut right after one, which the next append
+     * ("c", 17 bytes) leaves lying exactly where the record after "c" would start. Without the cut, the next open read
+     * it as entry 3, an entry of term 9 that no leader ever sent.
+     */
+    @Test
+    public void aTornTailIsCutOffSoItsBytesCannotBecomeAnEntry() throws IOException {
+        Path dir = Files.createTempDirectory("raftkv");
+        try (FileStorage s = new FileStorage(dir)) {
+            s.append(List.of(e(1, "a")));
+            s.sync();
+        }
+        byte[] phantom = "phantom".getBytes();
+        java.nio.ByteBuffer inner = java.nio.ByteBuffer.allocate(4 + 8 + phantom.length + 4);
+        inner.putInt(phantom.length).putLong(9).put(phantom);
+        java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(inner.array(), 4, 8 + phantom.length);
+        inner.putInt((int) crc.getValue());
+        // A record of term 1 whose command is 5 bytes and then the record above, torn right after it.
+        java.nio.ByteBuffer torn = java.nio.ByteBuffer.allocate(4 + 8 + 5 + inner.capacity());
+        torn.putInt(5 + inner.capacity() + 100).putLong(1).put("xxxxx".getBytes()).put(inner.array());
+        try (FileChannel ch = FileChannel.open(dir.resolve("log"), StandardOpenOption.APPEND)) {
+            ch.write(java.nio.ByteBuffer.wrap(torn.array()));
+        }
+        try (FileStorage s = new FileStorage(dir)) {
+            Check.equal(1L, s.lastIndex(), "torn record dropped");
+            s.append(List.of(e(2, "c")));
+            s.sync();
+        }
+        try (FileStorage s = new FileStorage(dir)) {
+            Check.equal(2L, s.lastIndex(), "nothing after the entry appended since");
+            Check.equal(2L, s.lastTerm(), "last term");
+        }
+    }
+
     @Test
     public void corruptRecordIsDetectedByChecksum() throws IOException {
         Path dir = Files.createTempDirectory("raftkv");
