@@ -461,6 +461,34 @@ public class TcpClusterTest {
     }
 
     /**
+     * /status was formatted in the JVM's default locale, which comes from LANG, and under ar_EG or fa_IR %d writes
+     * Arabic or Persian digits: the node answered "term": followed by U+0663 for term 3, which is not JSON, so any
+     * monitor parsing /status failed on every node started under such a LANG.
+     */
+    @Test
+    public void statusIsJsonWhateverTheLocale() throws Exception {
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path dir = Files.createTempDirectory("raftkv-locale");
+        java.util.Locale before = java.util.Locale.getDefault();
+        try (KvServer s = new KvServer("n1", cluster, dir, RaftConfig.defaults(), "memory")) {
+            s.start();
+            Check.eventually(() -> s.node().status().role() == RaftNode.Role.LEADER, 5000, "leader elected");
+            int port = cluster.get("n1").httpPort();
+            for (String key : new String[] {"a", "b", "c"})
+                Check.equal(200, call("PUT", port, "/kv/" + key, "v").statusCode(), "put " + key);
+            for (String tag : new String[] {"ar-EG", "fa-IR", "th-TH-u-nu-thai"}) {
+                java.util.Locale.setDefault(java.util.Locale.forLanguageTag(tag));
+                String body = call("GET", port, "/status", null).body();
+                Check.isTrue(body.matches("\\{\"id\":\"n1\",\"role\":\"LEADER\",\"term\":[0-9]+,\"leader\":\"n1\","
+                        + "\"commitIndex\":[0-9]+,\"lastApplied\":[0-9]+,\"lastLogIndex\":[0-9]+,\"snapshotIndex\":0,"
+                        + "\"keys\":3}\\R"), "status under " + tag + ": " + body);
+            }
+        } finally {
+            java.util.Locale.setDefault(before);
+        }
+    }
+
+    /**
      * curl and browsers resolve "." and ".." segments before sending, other clients do not, so a key holding one named
      * a different key depending on who asked: "PUT /kv/a/../b" stored "a/../b", which curl could only ever reach as
      * "b". Such keys are refused, encoded dots included; dots inside a segment are ordinary characters.

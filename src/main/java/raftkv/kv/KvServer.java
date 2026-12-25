@@ -362,7 +362,9 @@ public final class KvServer implements AutoCloseable {
                 return;
             }
             RaftNode.Status s = node.status();
-            String json = String.format(
+            // In the root locale: the default one comes from LANG, and under ar_EG or fa_IR %d writes Arabic or Persian
+            // digits, which no JSON parser takes as a number.
+            String json = String.format(java.util.Locale.ROOT,
                     "{\"id\":\"%s\",\"role\":\"%s\",\"term\":%d,\"leader\":%s,\"commitIndex\":%d,"
                             + "\"lastApplied\":%d,\"lastLogIndex\":%d,\"snapshotIndex\":%d,\"keys\":%d}%n",
                     s.id(), s.role(), s.term(), s.leaderId() == null ? "null" : "\"" + s.leaderId() + "\"",
