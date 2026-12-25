@@ -361,6 +361,49 @@ public class RaftTest {
         }
     }
 
+    /**
+     * Stopping a node's loop drops what it has queued but must not interrupt the task it is running: an interrupt
+     * during a FileChannel write or force closes the channel. A KvServer closed under write load lost its open Raft log
+     * in the middle of an fsync that way, logged a storage failure, and threw from close() before it closed the LSM
+     * tables and released the data directory lock, so the directory could not be opened again in that process.
+     */
+    @Test
+    public void stoppingALoopLetsTheRunningTaskFinishItsIoAndDropsTheRest() throws Exception {
+        java.nio.file.Path file = java.nio.file.Files.createTempFile("loop", ".dat");
+        raftkv.core.ThreadEventLoop loop = new raftkv.core.ThreadEventLoop("loop-test");
+        java.util.concurrent.CountDownLatch running = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean stopping = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean droppedTaskRan = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<Object> outcome = new java.util.concurrent.atomic.AtomicReference<>();
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(file,
+                java.nio.file.StandardOpenOption.WRITE)) {
+            loop.execute(() -> {
+                running.countDown();
+                long deadline = System.currentTimeMillis() + 5000;
+                while (!stopping.get() && System.currentTimeMillis() < deadline) Thread.onSpinWait();
+                long settle = System.currentTimeMillis() + 200; // long enough for an interrupt from shutdown to land
+                while (System.currentTimeMillis() < settle && !Thread.currentThread().isInterrupted()) Thread.onSpinWait();
+                try {
+                    ch.write(java.nio.ByteBuffer.wrap(new byte[] {1}), 0);
+                    ch.force(false);
+                    outcome.set("written");
+                } catch (java.io.IOException e) {
+                    outcome.set(e);
+                }
+            });
+            loop.execute(() -> droppedTaskRan.set(true));
+            loop.schedule(() -> droppedTaskRan.set(true), 20);
+            running.await();
+            stopping.set(true);
+            loop.shutdown(); // waits for the running task
+            Check.equal("written", outcome.get(), "the running task's write and fsync");
+            Check.isTrue(ch.isOpen(), "the file is still open after the loop stopped");
+            Check.sleep(100);
+            Check.isTrue(!droppedTaskRan.get(), "a queued task or timer ran after shutdown");
+            Check.isTrue(!loop.execute(() -> droppedTaskRan.set(true)), "a stopped loop takes no new task");
+        }
+    }
+
     /** An event loop the test turns by hand: tasks wait until {@link #drain}, timers until {@link #fireTimers}. */
     private static final class ManualLoop implements raftkv.core.EventLoop {
         final java.util.ArrayDeque<Runnable> tasks = new java.util.ArrayDeque<>();
