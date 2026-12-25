@@ -334,4 +334,37 @@ public class LsmStoreTest {
             }
         }
     }
+
+    /**
+     * Table file names were formatted in the JVM's default locale, which comes from LANG, and under ar_EG or fa_IR
+     * "%06d" writes Arabic or Persian digits. So a store named its tables by how the node happened to be started: one
+     * restarted under the other locale looked for sst-000001.sst by another name and refused to open with "missing
+     * table file", and its file names held digits no tool expects.
+     */
+    @Test
+    public void tableFileNamesDoNotDependOnTheLocale() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        java.util.Locale before = java.util.Locale.getDefault();
+        try {
+            java.util.Locale.setDefault(java.util.Locale.ROOT);
+            try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.tiny())) {
+                store.put(b("a"), b("1"));
+                store.flush();
+            }
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar-EG"));
+            try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.tiny())) {
+                Check.equal("1", s(store.get(b("a"))), "a table written in the root locale, read in ar-EG");
+                store.put(b("b"), b("2"));
+                store.flush();
+            }
+            for (String name : new RealDisk(dir).list())
+                Check.isTrue(name.chars().allMatch(c -> c < 128), "file name in ASCII: " + name);
+            java.util.Locale.setDefault(java.util.Locale.ROOT);
+            try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.tiny())) {
+                Check.equal("2", s(store.get(b("b"))), "a table written in ar-EG, read in the root locale");
+            }
+        } finally {
+            java.util.Locale.setDefault(before);
+        }
+    }
 }

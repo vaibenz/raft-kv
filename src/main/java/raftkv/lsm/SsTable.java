@@ -41,8 +41,12 @@ final class SsTable {
             return fileName(id);
         }
 
+        /**
+         * In the root locale: the default one comes from LANG, and under ar_EG or fa_IR "%06d" writes Arabic or Persian
+         * digits, so a node restarted under another LANG looked for its tables by other names and refused to open.
+         */
         static String fileName(long id) {
-            return String.format("sst-%06d.sst", id);
+            return String.format(java.util.Locale.ROOT, "sst-%06d.sst", id);
         }
 
         boolean overlaps(byte[] from, byte[] to) {
