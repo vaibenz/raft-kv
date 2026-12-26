@@ -77,6 +77,28 @@ public class SimTest {
         caught(Mutation.SKIP_SST_FSYNC, 100);
     }
 
+    /**
+     * make mutations names each mutation in lower case with dashes. The name was upper cased in the JVM's default
+     * locale, which comes from LANG, and under tr_TR or az_AZ "read-without-quorum" became "READ_W\u0130THOUT_QUORUM",
+     * which is no constant, so the planted bug was never switched on and the simulator died instead.
+     */
+    @Test
+    public void mutationNamesParseWhateverTheLocale() {
+        java.util.Locale before = java.util.Locale.getDefault();
+        try {
+            for (String tag : new String[] {"en-US", "tr-TR", "az-AZ"}) {
+                java.util.Locale.setDefault(java.util.Locale.forLanguageTag(tag));
+                for (Mutation m : Mutation.values()) {
+                    String name = m.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-');
+                    Check.equal(m, Mutation.parse(name), name + " under " + tag);
+                }
+                Check.equal(Mutation.NONE, Mutation.parse(null), "no mutation under " + tag);
+            }
+        } finally {
+            java.util.Locale.setDefault(before);
+        }
+    }
+
     // COMMIT_OLD_TERM (Figure 8) is also caught, but rarely: the leader's no-op closes most of the window, so it
     // takes a few thousand seeds. It runs in `make mutations` rather than here.
 }

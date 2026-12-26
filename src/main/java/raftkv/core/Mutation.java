@@ -24,8 +24,13 @@ public enum Mutation {
 
     private static Mutation active = parse(System.getProperty("raftkv.mutation"));
 
-    private static Mutation parse(String s) {
-        return s == null || s.isEmpty() ? NONE : valueOf(s.toUpperCase().replace('-', '_'));
+    /**
+     * The name as given to -Draftkv.mutation, such as "read-without-quorum". Upper cased in the root locale: the default
+     * one comes from LANG, and under tr_TR or az_AZ "i" upper cases to a dotted capital I, so every name with an i in it
+     * (five of the six) named no constant, the simulator died on its first check, and make mutations failed.
+     */
+    public static Mutation parse(String s) {
+        return s == null || s.isEmpty() ? NONE : valueOf(s.toUpperCase(java.util.Locale.ROOT).replace('-', '_'));
     }
 
     public static boolean is(Mutation m) {
