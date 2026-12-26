@@ -367,4 +367,42 @@ public class LsmStoreTest {
             java.util.Locale.setDefault(before);
         }
     }
+
+    /**
+     * A compaction commits its manifest and only then deletes the tables it replaced, so a node killed in between
+     * leaves those files behind, named by ids below nextFileId that no flush will ever reuse. A flush or compaction
+     * killed before its commit leaves a table no manifest names, and an atomic write killed before its rename leaves
+     * MANIFEST.tmp. All of it is deleted on open; with that removed every test still passed, while each such crash
+     * kept its dead tables on disk for good.
+     */
+    @Test
+    public void filesLeftBehindByACrashAreDeletedOnOpen() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        byte[] replaced;
+        long next;
+        try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.tiny())) {
+            store.put(b("a"), b("1"));
+            store.flush();
+            replaced = Files.readAllBytes(dir.resolve(SsTable.Meta.fileName(1)));
+            for (int round = 0; round < 3; round++) { // level 0 reaches its trigger and table 1 is compacted away
+                store.put(b("k" + round), b("v" + round));
+                store.flush();
+            }
+            next = Manifest.load(new RealDisk(dir)).nextFileId();
+        }
+        Check.isTrue(!Files.exists(dir.resolve(SsTable.Meta.fileName(1))), "table 1 was replaced by a compaction");
+        Files.write(dir.resolve(SsTable.Meta.fileName(1)), replaced); // killed after the commit, before the delete
+        Files.write(dir.resolve(SsTable.Meta.fileName(next)), replaced); // killed before a flush committed
+        Files.write(dir.resolve(Manifest.FILE + ".tmp"), b("half written")); // killed before the rename
+
+        try (LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.tiny())) {
+            List<String> live = new ArrayList<>();
+            for (SsTable.Meta m : Manifest.load(new RealDisk(dir)).tables()) live.add(m.fileName());
+            live.add(Manifest.FILE);
+            live.sort(null);
+            Check.equal(live, new RealDisk(dir).list(), "only the manifest and the tables it names are left");
+            Check.equal("1", s(store.get(b("a"))), "a, from the table that replaced table 1");
+            Check.equal("v2", s(store.get(b("k2"))), "k2");
+        }
+    }
 }
