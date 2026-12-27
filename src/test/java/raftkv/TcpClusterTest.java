@@ -139,6 +139,37 @@ public class TcpClusterTest {
     }
 
     /**
+     * The Raft port is only bound when the node starts, so a taken one fails start(), not the constructor. That
+     * failure used to leave the HTTP port, the Raft log, the LSM tables and the data directory lock open, so the same
+     * node could not be opened again in this process (the HTTP port taken, the directory "in use by another running
+     * node") until close(), and the node said it was running. Now start() closes what the constructor opened, and a close() after it, such as main's shutdown hook,
+     * does nothing more.
+     */
+    @Test
+    public void aServerWhoseRaftPortIsTakenLeavesNothingOpen() throws Exception {
+        Path dir = Files.createTempDirectory("raftkv-raftport").toRealPath().resolve("n1");
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        KvServer failed = new KvServer("n1", cluster, dir, RaftConfig.defaults());
+        try (ServerSocket taken = new ServerSocket()) {
+            taken.bind(new java.net.InetSocketAddress("127.0.0.1", cluster.get("n1").raftPort()));
+            try {
+                failed.start();
+                throw new AssertionError("started on a taken Raft port");
+            } catch (IllegalStateException expected) {
+                Check.isTrue(expected.getMessage().contains("cannot bind Raft port"), expected.getMessage());
+            }
+        }
+        Check.isTrue(!failed.node().isRunning(), "a node that could not start says it is not running");
+        if (openFilesUnder(dir) >= 0) Check.equal(0L, openFilesUnder(dir), "files still open after the failed start");
+        failed.close(); // as main's shutdown hook does: nothing left to close, and nothing thrown
+        try (KvServer again = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            again.start();
+            Check.eventually(() -> again.node().status().role() == RaftNode.Role.LEADER, 5000, "leader after the failed start");
+            Check.equal(200, call("PUT", cluster.get("n1").httpPort(), "/kv/x", "1").statusCode(), "put");
+        }
+    }
+
+    /**
      * A node listens on the host it is listed under, not on every interface. Listed as 127.0.0.1, as in
      * scripts/cluster.sh, it used to accept Raft frames and HTTP writes from anyone on the network, and the Raft port
      * takes any sender's word for which peer it is, so a stranger could pose as the leader of a higher term. Checked

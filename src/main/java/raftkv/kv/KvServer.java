@@ -170,8 +170,21 @@ public final class KvServer implements AutoCloseable {
         http.createContext("/status", this::handleStatus);
     }
 
+    /**
+     * The Raft port is bound here, not in the constructor, so a taken one fails now. That used to leave the HTTP port,
+     * the Raft log, the LSM tables and the data directory lock open, and the node saying it was running, so neither the
+     * port nor the directory could be used again in this process until close(). Now what the constructor opened is
+     * closed before the error goes on.
+     */
     public void start() {
-        node.start();
+        try {
+            node.start();
+        } catch (RuntimeException e) {
+            stopHttp();
+            node.stop();
+            closeStores();
+            throw e;
+        }
         startHttp();
     }
 
@@ -185,8 +198,8 @@ public final class KvServer implements AutoCloseable {
     /**
      * Releases the HTTP port, also when the server never started. The port is bound in the constructor, and its channel
      * is registered with the server's selector, which only closes it for real when its dispatcher thread runs: stop()
-     * on a server that was never started left the port bound, so a node constructed and closed without start() kept
-     * its HTTP port until a garbage collection. Started first, it closes now.
+     * on a server that was never started left the port bound, so a node constructed and closed without start(), or
+     * whose start failed, kept its HTTP port until a garbage collection. Started first, it closes now.
      */
     private synchronized void stopHttp() {
         if (httpStopped) return;
@@ -210,7 +223,12 @@ public final class KvServer implements AutoCloseable {
         closeStores();
     }
 
-    private void closeStores() {
+    private boolean storesClosed;
+
+    /** Once only: a failed start closes the stores, and main's shutdown hook calls close() after it all the same. */
+    private synchronized void closeStores() {
+        if (storesClosed) return;
+        storesClosed = true;
         storage.close();
         if (machine instanceof AutoCloseable c) {
             try {
@@ -688,7 +706,13 @@ public final class KvServer implements AutoCloseable {
         KvServer server = new KvServer(id, cluster, data, RaftConfig.defaults(),
                 opts.getOrDefault("--engine", "lsm"));
         Runtime.getRuntime().addShutdownHook(new Thread(server::close));
-        server.start();
+        try {
+            server.start();
+        } catch (IllegalStateException e) { // the Raft port is taken: said in one line, not as a stack trace
+            System.err.println("raftkv: " + e.getMessage() + (e.getCause() == null ? "" : ": " + e.getCause().getMessage()));
+            System.exit(1);
+            return;
+        }
         NodeAddress self = server.cluster.get(id);
         System.out.printf("node %s: raft on :%d, http on :%d, data in %s%n", id, self.raftPort(), self.httpPort(),
                 data.toAbsolutePath());
