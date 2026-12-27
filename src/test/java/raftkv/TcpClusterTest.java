@@ -121,6 +121,24 @@ public class TcpClusterTest {
     }
 
     /**
+     * A node closed without ever being started frees its HTTP port, which the constructor binds. The JDK server only
+     * really closes a channel registered with its selector once its dispatcher thread runs, so stop() on a server that
+     * never started left the port bound until a garbage collection, and opening the same node again failed with
+     * "Address already in use".
+     */
+    @Test
+    public void aServerClosedWithoutStartingFreesItsHttpPort() throws Exception {
+        Path dir = Files.createTempDirectory("raftkv-nostart").toRealPath().resolve("n1");
+        Map<String, NodeAddress> cluster = Map.of("n1", new NodeAddress("127.0.0.1", freePort(), freePort()));
+        for (int i = 0; i < 3; i++) new KvServer("n1", cluster, dir, RaftConfig.defaults()).close();
+        try (KvServer again = new KvServer("n1", cluster, dir, RaftConfig.defaults())) {
+            again.start();
+            Check.eventually(() -> again.node().status().role() == RaftNode.Role.LEADER, 5000, "leader");
+            Check.equal(200, call("PUT", cluster.get("n1").httpPort(), "/kv/x", "1").statusCode(), "put");
+        }
+    }
+
+    /**
      * A node listens on the host it is listed under, not on every interface. Listed as 127.0.0.1, as in
      * scripts/cluster.sh, it used to accept Raft frames and HTTP writes from anyone on the network, and the Raft port
      * takes any sender's word for which peer it is, so a stranger could pose as the leader of a higher term. Checked

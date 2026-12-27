@@ -172,7 +172,27 @@ public final class KvServer implements AutoCloseable {
 
     public void start() {
         node.start();
+        startHttp();
+    }
+
+    private boolean httpStarted, httpStopped;
+
+    private synchronized void startHttp() {
         http.start();
+        httpStarted = true;
+    }
+
+    /**
+     * Releases the HTTP port, also when the server never started. The port is bound in the constructor, and its channel
+     * is registered with the server's selector, which only closes it for real when its dispatcher thread runs: stop()
+     * on a server that was never started left the port bound, so a node constructed and closed without start() kept
+     * its HTTP port until a garbage collection. Started first, it closes now.
+     */
+    private synchronized void stopHttp() {
+        if (httpStopped) return;
+        httpStopped = true;
+        if (!httpStarted) startHttp();
+        http.stop(0);
     }
 
     public RaftNode node() {
@@ -185,7 +205,7 @@ public final class KvServer implements AutoCloseable {
 
     @Override
     public void close() {
-        http.stop(0);
+        stopHttp();
         node.stop();
         closeStores();
     }
