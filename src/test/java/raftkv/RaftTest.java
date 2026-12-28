@@ -689,6 +689,57 @@ public class RaftTest {
         leader.stop();
     }
 
+    /**
+     * A follower that needs the snapshot is sent it once, not again on every heartbeat or refusal while that one is on
+     * its way: an image can be tens of megabytes, and the follower would install each copy from scratch. Nothing covered
+     * the throttle: with it removed, every test and the simulator seeds in make test still passed, while here the
+     * leader sent n2 the whole image four times before n2 had answered the first.
+     */
+    @Test
+    public void aSnapshotStillOnItsWayIsNotSentAgain() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        KvStateMachine image = new KvStateMachine();
+        image.apply(1, 1, KvStateMachine.put(0, 0, "a", "1".getBytes()));
+        storage.installSnapshot(5, 1, image.snapshot()); // entries 1 to 5 live only in the snapshot
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        n1.receive(new Message.VoteReply(1, "n2", true, true, round));
+        loop.drain();
+        n1.receive(new Message.VoteReply(2, "n2", true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term 2");
+
+        out.clear();
+        n1.receive(new Message.AppendReply(2, "n2", false, 0, 1, 0, 0)); // n2's log is empty
+        loop.drain();
+        java.util.function.LongSupplier snapshotsToN2 = () -> out.stream()
+                .filter(e -> e.getKey().equals("n2") && e.getValue() instanceof Message.InstallSnapshot).count();
+        Check.equal(1L, snapshotsToN2.getAsLong(), "n2 is sent the snapshot");
+
+        loop.fireTimers(); // a heartbeat
+        for (int i = 0; i < 2; i++) n1.receive(new Message.AppendReply(2, "n2", false, 0, 1, 0, 0)); // late refusals
+        loop.drain();
+        Check.equal(1L, snapshotsToN2.getAsLong(), "the snapshot is sent again before n2 has answered");
+
+        n1.receive(new Message.SnapshotReply(2, "n2", 5, 0));
+        loop.drain();
+        Check.equal(5L, lastAppendTo(out, "n2").prevLogIndex(), "after its answer n2 gets the entries past 5");
+        Check.equal(1L, snapshotsToN2.getAsLong(), "and no other snapshot");
+        n1.stop();
+    }
+
     private static Message.AppendEntries lastAppendTo(List<Map.Entry<String, Message>> out, String peer) {
         return out.stream().filter(e -> e.getKey().equals(peer) && e.getValue() instanceof Message.AppendEntries)
                 .map(e -> (Message.AppendEntries) e.getValue()).reduce((a, b) -> b).orElseThrow();
