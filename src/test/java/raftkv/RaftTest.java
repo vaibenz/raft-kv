@@ -614,6 +614,87 @@ public class RaftTest {
     }
 
     /**
+     * A rejected AppendEntries skips back a whole term at a time (section 5.3, the optimisation after Figure 7), not one
+     * entry per round trip. The follower names the first index of the term that conflicts, and the leader resumes after
+     * its own last entry of that term, or at that first index if it has none of the term. Nothing covered either side:
+     * with the follower naming the conflicting index itself, or the leader ignoring the term it was told, every test and
+     * the simulator seeds in make test still passed, while a follower holding a long run of a deposed leader's entries
+     * took one round trip per entry to be repaired.
+     */
+    @Test
+    public void aRejectedAppendBacksUpAWholeTermAtATime() {
+        // Follower side: n1 holds index 1 from term 1 and 2..21 from term 2, none of which the term 3 leader has.
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(2, null);
+        List<raftkv.core.LogEntry> log = new java.util.ArrayList<>();
+        log.add(new raftkv.core.LogEntry(1, new byte[0]));
+        for (int i = 2; i <= 21; i++) log.add(new raftkv.core.LogEntry(2, KvStateMachine.put(0, 0, "k" + i, new byte[1])));
+        storage.append(log);
+        storage.sync();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        n1.receive(new Message.AppendEntries(3, "n2", 21, 3, List.of(), 0, 1));
+        loop.drain();
+        Message.AppendReply reply = sent.stream().filter(m -> m instanceof Message.AppendReply)
+                .map(m -> (Message.AppendReply) m).reduce((a, b) -> b).orElseThrow();
+        Check.isTrue(!reply.success(), "a mismatch at index 21 is refused");
+        Check.equal(2L, reply.conflictTerm(), "the term found at index 21");
+        Check.equal(2L, reply.conflictIndex(), "the first index of that term, not index 21");
+        n1.stop();
+
+        // Leader side: n1 holds index 1 from term 1 and 2..11 from term 3, and is elected in term 4.
+        ManualLoop leaderLoop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage leaderStorage = new raftkv.storage.MemoryStorage();
+        leaderStorage.setTermAndVote(3, null);
+        log.clear();
+        log.add(new raftkv.core.LogEntry(1, new byte[0]));
+        for (int i = 2; i <= 11; i++) log.add(new raftkv.core.LogEntry(3, KvStateMachine.put(0, 0, "k" + i, new byte[1])));
+        leaderStorage.append(log);
+        leaderStorage.sync();
+        RaftNode leader = new RaftNode("n1", List.of("n2", "n3"), leaderStorage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, leaderLoop, new java.util.Random(1));
+        leader.start();
+        leaderLoop.drain();
+        leaderLoop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        leader.receive(new Message.VoteReply(3, "n2", true, true, round));
+        leaderLoop.drain();
+        leader.receive(new Message.VoteReply(4, "n2", true, false));
+        leaderLoop.drain();
+        Check.equal(RaftNode.Role.LEADER, leader.status().role(), "n1 leads term 4");
+        Check.equal(12L, leader.status().lastLogIndex(), "with its no-op at index 12");
+
+        out.clear();
+        // n2 has term 2 from index 3 on, a term n1 never saw: resume at index 3, the first of that term.
+        leader.receive(new Message.AppendReply(4, "n2", false, 0, 3, 2, 0));
+        // n3 has term 3 from index 5 on, which n1 holds up to index 11: resume right after it.
+        leader.receive(new Message.AppendReply(4, "n3", false, 0, 5, 3, 0));
+        leaderLoop.drain();
+        Check.equal(2L, lastAppendTo(out, "n2").prevLogIndex(), "n2 is sent everything after index 2");
+        Check.equal(11L, lastAppendTo(out, "n3").prevLogIndex(), "n3 is sent everything after index 11");
+        leader.stop();
+    }
+
+    private static Message.AppendEntries lastAppendTo(List<Map.Entry<String, Message>> out, String peer) {
+        return out.stream().filter(e -> e.getKey().equals(peer) && e.getValue() instanceof Message.AppendEntries)
+                .map(e -> (Message.AppendEntries) e.getValue()).reduce((a, b) -> b).orElseThrow();
+    }
+
+    /**
      * A follower may commit only up to the last entry the AppendEntries proved matches the leader's log (Figure 2,
      * receiver rule 5), never all the way to the leader's commit index when its own log runs further. Here n1 holds
      * x=stale at index 3 from term 1, which no leader ever committed, while leader n2 committed x=new at index 3 in
