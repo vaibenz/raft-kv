@@ -61,6 +61,24 @@ public class LinearizabilityTest {
         Check.isTrue(linearizable(), "reads overlapping a write");
     }
 
+    /**
+     * The simulator's clock counts whole milliseconds, so one operation often returns in the same millisecond the next
+     * one is invoked. Which of them really came first is then unknown, and the checker must take them as concurrent,
+     * as its comment says, or it reports a correct cluster as broken.
+     */
+    @Test
+    public void operationsThatTouchInTimeAreConcurrent() {
+        write(1, "a", 0, 10);
+        write(2, "b", 10, 20); // invoked in the millisecond the write of a returned
+        read(3, "a", 30, 40);  // so b may have gone first and been overwritten by a
+        Check.isTrue(linearizable(), "a write invoked as another returns may be ordered before it");
+        h.clear();
+        write(1, "a", 0, 10);
+        write(2, "b", 11, 20); // a millisecond later: a is already in place
+        read(3, "a", 30, 40);
+        Check.isTrue(!linearizable(), "a write invoked after another returned is ordered after it");
+    }
+
     @Test
     public void readsCannotGoBackInTime() {
         write(1, "a", 0, 10);
