@@ -135,6 +135,31 @@ public class LinearizabilityTest {
         Check.isTrue(!linearizable(), "an unknown cas whose expected value never held cannot have written");
     }
 
+    /**
+     * Each key is checked on its own, which is what keeps the search small, so a violation on any key must still be
+     * found and reported as that key's, with only that key's operations. Every other test used the one key "k".
+     */
+    @Test
+    public void aViolationOnAnyKeyIsFoundAndNamed() {
+        write(1, "a", 0, 10);
+        read(2, "a", 20, 30); // key k is fine
+        Op[] j = {
+                new Op(h.size(), 1, "j", Op.Kind.WRITE, "x", null, 0),
+                new Op(h.size() + 1, 1, "j", Op.Kind.WRITE, "y", null, 20),
+                new Op(h.size() + 2, 2, "j", Op.Kind.READ, null, null, 40)};
+        j[0].returned = 10;
+        j[1].returned = 30;
+        j[2].returned = 50;
+        j[2].readResult = "x"; // stale: y was acknowledged before this read began
+        h.addAll(List.of(j));
+        write(3, "b", 60, 70);
+        read(2, "b", 80, 90);
+        Linearizability.Violation v = Linearizability.check(h);
+        Check.isTrue(v != null, "a stale read on the second key is found");
+        Check.equal("j", v.key(), "the violation names the key it is on");
+        Check.equal(List.of(j), v.ops(), "and lists only that key's operations");
+    }
+
     @Test
     public void absentKeyReadsAsNull() {
         read(1, null, 0, 10);
