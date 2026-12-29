@@ -23,11 +23,12 @@ public class LinearizabilityTest {
         h.add(op);
     }
 
-    private void cas(int client, String expected, String v, Boolean ok, long from, long to) {
+    private Op cas(int client, String expected, String v, Boolean ok, long from, long to) {
         Op op = new Op(h.size(), client, "k", Op.Kind.CAS, v, expected, from);
         op.returned = to;
         op.casResult = ok;
         h.add(op);
+        return op;
     }
 
     private boolean linearizable() {
@@ -91,6 +92,29 @@ public class LinearizabilityTest {
         Check.isTrue(linearizable(), "cas a->b succeeds, cas a->c fails");
         cas(3, "b", "d", false, 80, 90); // the value is b, so this cas had to succeed
         Check.isTrue(!linearizable(), "a failed cas on a matching value is impossible");
+    }
+
+    /**
+     * A client that gives up on a compare and set records no result, and the simulator does that whenever a CAS
+     * misses its deadline. Such a CAS may have taken effect, but only as a CAS: only if the value really was the
+     * expected one at the point it is placed. Nothing else tested the unknown branch of the model.
+     */
+    @Test
+    public void unknownOutcomeCasTakesEffectOnlyIfItMatched() {
+        write(1, "a", 0, 10);
+        cas(2, "a", "b", null, 20, 30).returned = Op.NEVER;
+        read(3, "b", 40, 50);
+        Check.isTrue(linearizable(), "an unknown cas whose expected value held may have taken effect");
+        h.clear();
+        write(1, "a", 0, 10);
+        cas(2, "a", "b", null, 20, 30).returned = Op.NEVER;
+        read(3, "a", 40, 50);
+        Check.isTrue(linearizable(), "or not have taken effect at all");
+        h.clear();
+        write(1, "a", 0, 10);
+        cas(2, "x", "b", null, 20, 30).returned = Op.NEVER;
+        read(3, "b", 40, 50);
+        Check.isTrue(!linearizable(), "an unknown cas whose expected value never held cannot have written");
     }
 
     @Test
