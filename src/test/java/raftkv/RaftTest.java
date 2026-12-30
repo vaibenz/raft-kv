@@ -740,6 +740,58 @@ public class RaftTest {
         n1.stop();
     }
 
+    /**
+     * A batch stops before the entry that would take its commands past maxBatchBytes, but always carries at least one
+     * entry, so a command larger than the whole budget is still sent, on its own. appendBatchesStayWithinTheByteBudget
+     * covers the cap with 4 KiB values under a 32 KiB budget, where no single command is over it; with the "at least
+     * one" removed, every test and the simulator seeds in make test still passed, while here the leader sent n2 an
+     * empty AppendEntries for index 5 on every try, so the write never committed and nothing after it could either.
+     */
+    @Test
+    public void aCommandLargerThanTheBatchBudgetIsStillSentOnItsOwn() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        RaftConfig f = RaftConfig.fast();
+        RaftConfig budget100 = new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(),
+                100_000, 100);
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), budget100,
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        n1.receive(new Message.VoteReply(1, "n2", true, true, round));
+        loop.drain();
+        n1.receive(new Message.VoteReply(2, "n2", true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term 2");
+        n1.receive(new Message.AppendReply(2, "n2", true, 1, 0, 0, 0)); // n2 has the no-op at index 1
+        loop.drain();
+
+        out.clear();
+        for (int i = 0; i < 3; i++) n1.propose(KvStateMachine.put(0, 0, "k", new byte[18])); // 40 byte commands
+        CompletableFuture<byte[]> big = n1.propose(KvStateMachine.put(0, 0, "k", new byte[278])); // 300 bytes
+        loop.drain(); // indexes 2 to 5, flushed together
+        for (long match = 3; match <= 5; match++) {
+            n1.receive(new Message.AppendReply(2, "n2", true, match, 0, 0, 0));
+            loop.drain();
+        }
+        List<Integer> batches = out.stream()
+                .filter(e -> e.getKey().equals("n2") && e.getValue() instanceof Message.AppendEntries)
+                .map(e -> ((Message.AppendEntries) e.getValue()).entries().size()).toList();
+        Check.equal(List.of(2, 1, 1), batches, "entries per batch to n2 (40 + 40, then 40, then 300 alone)");
+        Check.isTrue(big.isDone() && !big.isCompletedExceptionally(), "the 300 byte write committed");
+        Check.equal(5L, n1.status().commitIndex(), "commit index");
+        n1.stop();
+    }
+
     private static Message.AppendEntries lastAppendTo(List<Map.Entry<String, Message>> out, String peer) {
         return out.stream().filter(e -> e.getKey().equals(peer) && e.getValue() instanceof Message.AppendEntries)
                 .map(e -> (Message.AppendEntries) e.getValue()).reduce((a, b) -> b).orElseThrow();
