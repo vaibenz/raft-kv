@@ -792,6 +792,66 @@ public class RaftTest {
         n1.stop();
     }
 
+    /**
+     * A node elected again starts its count of what each follower holds from nothing. What a follower acknowledged in
+     * the node's earlier term proves nothing now: the entries it acknowledged may since have been overwritten, on the
+     * node itself and on the follower, by another leader. Here n1 led term 2 and n2 acknowledged index 2, which never
+     * committed; n3's term 3 replaced it, and in term 4 n1 put its no-op at index 2. Counting n2's old acknowledgement
+     * there committed the no-op with only n1 and n3 holding it, two of five. Nothing covered the reset: kept from the
+     * earlier term instead, every test and the simulator seeds in make test still passed.
+     */
+    @Test
+    public void aLeaderElectedAgainDoesNotCountAcknowledgementsFromItsEarlierTerm() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3", "n4", "n5"), storage, new KvStateMachine(),
+                RaftConfig.fast(), raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        electN1(n1, loop, out, 2, "n2", "n3");
+        n1.propose(KvStateMachine.put(0, 0, "x", "1".getBytes())); // index 2, after the no-op
+        loop.drain();
+        n1.receive(new Message.AppendReply(2, "n2", true, 2, 0, 0, 0));
+        loop.drain();
+        Check.equal(0L, n1.status().commitIndex(), "commit index with only n1 and n2 holding index 2");
+
+        // n3 leads term 3 with its own no-op at index 1, and n1's entries of term 2 are gone.
+        n1.receive(new Message.AppendEntries(3, "n3", 0, 0, List.of(new raftkv.core.LogEntry(3, new byte[0])), 0, 1));
+        loop.drain();
+        Check.equal(1L, n1.status().lastLogIndex(), "n1's log after n3's term 3 replaced it");
+
+        electN1(n1, loop, out, 4, "n3", "n4");
+        Check.equal(2L, n1.status().lastLogIndex(), "n1's no-op of term 4 is at index 2");
+        n1.receive(new Message.AppendReply(4, "n3", true, 2, 0, 0, 0));
+        loop.drain();
+        Check.equal(0L, n1.status().commitIndex(), "commit index with only n1 and n3 holding index 2 of term 4");
+        n1.receive(new Message.AppendReply(4, "n4", true, 2, 0, 0, 0));
+        loop.drain();
+        Check.equal(2L, n1.status().commitIndex(), "commit index once n4 holds it too");
+        n1.stop();
+    }
+
+    /** Fires n1's election timer and grants it the PreVote and then the vote of term {@code term} from a and b. */
+    private static void electN1(RaftNode n1, ManualLoop loop, List<Map.Entry<String, Message>> out, long term,
+                                String a, String b) {
+        out.clear();
+        loop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        for (String peer : List.of(a, b)) n1.receive(new Message.VoteReply(term - 1, peer, true, true, round));
+        loop.drain();
+        for (String peer : List.of(a, b)) n1.receive(new Message.VoteReply(term, peer, true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term " + term);
+        Check.equal(term, n1.status().term(), "n1's term");
+    }
+
     private static Message.AppendEntries lastAppendTo(List<Map.Entry<String, Message>> out, String peer) {
         return out.stream().filter(e -> e.getKey().equals(peer) && e.getValue() instanceof Message.AppendEntries)
                 .map(e -> (Message.AppendEntries) e.getValue()).reduce((a, b) -> b).orElseThrow();
