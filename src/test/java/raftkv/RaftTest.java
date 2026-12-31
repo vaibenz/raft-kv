@@ -690,6 +690,55 @@ public class RaftTest {
     }
 
     /**
+     * A refusal never moves a follower's next index back to or below what that follower has already acknowledged. The
+     * network may reorder replies, so a refusal from an earlier probe in this term can arrive after the follower has
+     * caught up; everything up to its match index is known to be on it. Nothing covered the floor: with it removed,
+     * every test and the simulator seeds in make test still passed, while here such a late refusal made the leader
+     * resend n2 its whole snapshot, entries n2 already held.
+     */
+    @Test
+    public void aLateRefusalDoesNotSendAFollowerWhatItAlreadyAcknowledged() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(3, null);
+        KvStateMachine image = new KvStateMachine();
+        image.apply(1, 1, KvStateMachine.put(0, 0, "a", "1".getBytes()));
+        storage.installSnapshot(5, 1, image.snapshot()); // entries 1 to 5 live only in the snapshot
+        List<raftkv.core.LogEntry> log = new java.util.ArrayList<>();
+        for (int i = 6; i <= 11; i++) log.add(new raftkv.core.LogEntry(3, KvStateMachine.put(0, 0, "k" + i, new byte[1])));
+        storage.append(log);
+        storage.sync();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        n1.receive(new Message.VoteReply(3, "n2", true, true, round));
+        loop.drain();
+        n1.receive(new Message.VoteReply(4, "n2", true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term 4");
+        Check.equal(12L, n1.status().lastLogIndex(), "with its no-op at index 12");
+
+        n1.receive(new Message.AppendReply(4, "n2", true, 12, 0, 0, 0)); // n2 holds everything
+        loop.drain();
+        out.clear();
+        n1.receive(new Message.AppendReply(4, "n2", false, 0, 1, 0, 0)); // an earlier probe's refusal, late
+        loop.drain();
+        Check.isTrue(out.stream().noneMatch(e -> e.getKey().equals("n2") && e.getValue() instanceof Message.InstallSnapshot),
+                "the late refusal made n1 send n2 a snapshot of entries n2 already holds");
+        Check.equal(12L, lastAppendTo(out, "n2").prevLogIndex(), "n2 is sent only what comes after index 12");
+        n1.stop();
+    }
+
+    /**
      * A follower that needs the snapshot is sent it once, not again on every heartbeat or refusal while that one is on
      * its way: an image can be tens of megabytes, and the follower would install each copy from scratch. Nothing covered
      * the throttle: with it removed, every test and the simulator seeds in make test still passed, while here the
