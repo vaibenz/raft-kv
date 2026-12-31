@@ -731,6 +731,42 @@ public class RaftTest {
     }
 
     /**
+     * A follower whose PreVote is out and which then hears from a live leader drops the PreVote: a grant still on its
+     * way, given by a peer that had not heard from the leader yet either, must not start an election. Counted, it bumps
+     * the term and deposes the healthy leader, the very disruption PreVote exists to prevent. Nothing covered it: with
+     * the PreVote left running on an AppendEntries, every test and the simulator seeds in make test still passed.
+     */
+    @Test
+    public void aPreVoteGrantThatArrivesAfterTheLeaderIsHeardFromStartsNoElection() {
+        ManualLoop loop = new ManualLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // n1 has heard from no leader, so it sends PreVote probes
+        long round = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+        n1.receive(new Message.AppendEntries(1, "n2", 0, 0, List.of(), 0, 1)); // n2 leads term 1 after all
+        loop.drain();
+        sent.clear();
+        n1.receive(new Message.VoteReply(1, "n3", true, true, round)); // n3's grant of the probe, late
+        loop.drain();
+        Check.equal(1L, storage.term(), "a late PreVote grant made n1 stand for election");
+        Check.equal(RaftNode.Role.FOLLOWER, n1.status().role(), "n1 still follows n2");
+        Check.equal("n2", n1.status().leaderId(), "n1 still follows n2");
+        Check.isTrue(sent.stream().noneMatch(m -> m instanceof Message.RequestVote),
+                "n1 asked for votes against a live leader");
+        n1.stop();
+    }
+
+    /**
      * A refusal never moves a follower's next index back to or below what that follower has already acknowledged. The
      * network may reorder replies, so a refusal from an earlier probe in this term can arrive after the follower has
      * caught up; everything up to its match index is known to be on it. Nothing covered the floor: with it removed,
