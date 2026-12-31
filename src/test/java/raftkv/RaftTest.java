@@ -690,6 +690,47 @@ public class RaftTest {
     }
 
     /**
+     * A candidate that hears from the leader of its own term, by an AppendEntries or an InstallSnapshot, has lost that
+     * election and becomes a follower (section 5.2). Nothing covered the step down on an AppendEntries: with it removed,
+     * every test and the simulator seeds in make test still passed, while the node followed the leader as a candidate,
+     * and /status went on reporting it CANDIDATE next to a leader for as long as that leader lasted. The step down on
+     * an InstallSnapshot, the same rule, is checked here too.
+     */
+    @Test
+    public void aCandidateThatHearsFromTheLeaderOfItsTermBecomesAFollower() {
+        for (boolean snapshot : new boolean[] {false, true}) {
+            ManualLoop loop = new ManualLoop();
+            List<Message> sent = new java.util.ArrayList<>();
+            raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+            RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                    raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                        @Override public void send(String to, Message m) { sent.add(m); }
+
+                        @Override public void close() {}
+                    }, loop, new java.util.Random(1));
+            n1.start();
+            loop.drain();
+            loop.fireTimers(); // PreVote round
+            long round = sent.stream().filter(m -> m instanceof Message.RequestVote rv && rv.preVote())
+                    .mapToLong(m -> ((Message.RequestVote) m).round()).max().orElseThrow();
+            n1.receive(new Message.VoteReply(0, "n3", true, true, round));
+            loop.drain();
+            Check.equal(RaftNode.Role.CANDIDATE, n1.status().role(), "n1 stands for election in term 1");
+
+            KvStateMachine image = new KvStateMachine();
+            image.apply(1, 1, KvStateMachine.put(0, 0, "a", "1".getBytes()));
+            n1.receive(snapshot ? new Message.InstallSnapshot(1, "n2", 3, 1, image.snapshot(), 1)
+                    : new Message.AppendEntries(1, "n2", 0, 0, List.of(), 0, 1));
+            loop.drain();
+            String how = snapshot ? "an InstallSnapshot" : "an AppendEntries";
+            Check.equal(RaftNode.Role.FOLLOWER, n1.status().role(), "after " + how + " from the term 1 leader");
+            Check.equal("n2", n1.status().leaderId(), "n1 follows n2 after " + how);
+            Check.equal(1L, storage.term(), "the term is unchanged after " + how);
+            n1.stop();
+        }
+    }
+
+    /**
      * A refusal never moves a follower's next index back to or below what that follower has already acknowledged. The
      * network may reorder replies, so a refusal from an earlier probe in this term can arrive after the follower has
      * caught up; everything up to its match index is known to be on it. Nothing covered the floor: with it removed,
