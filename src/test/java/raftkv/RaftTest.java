@@ -1014,6 +1014,68 @@ public class RaftTest {
     }
 
     /**
+     * The throttle lasts only while a snapshot is on its way: once the follower has answered, a follower that needs
+     * another one gets it at once. It can need one soon after: the entries sent after its snapshot may be lost while
+     * the leader, applying quickly, compacts past them. Nothing covered lifting the throttle on the answer: with it
+     * kept, every test and the simulator seeds in make test still passed, while here the leader held n2 back for an
+     * election timeout after n2 had installed the first image, and under this test's clock, which never moves,
+     * for good.
+     */
+    @Test
+    public void anAnsweredSnapshotDoesNotHoldBackTheNextOne() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(1, null);
+        KvStateMachine image = new KvStateMachine();
+        image.apply(1, 1, KvStateMachine.put(0, 0, "a", "1".getBytes()));
+        storage.installSnapshot(5, 1, image.snapshot()); // entries 1 to 5 live only in the snapshot
+        RaftConfig f = RaftConfig.fast();
+        RaftConfig compactEveryTwo = new RaftConfig(f.electionMinMs(), f.electionMaxMs(), f.heartbeatMs(), f.maxBatch(), 2);
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), compactEveryTwo,
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        loop.fireTimers(); // PreVote round
+        long round = out.stream().filter(e -> e.getValue() instanceof Message.RequestVote rv && rv.preVote())
+                .mapToLong(e -> ((Message.RequestVote) e.getValue()).round()).max().orElseThrow();
+        n1.receive(new Message.VoteReply(1, "n2", true, true, round));
+        loop.drain();
+        n1.receive(new Message.VoteReply(2, "n2", true, false));
+        loop.drain();
+        Check.equal(RaftNode.Role.LEADER, n1.status().role(), "n1 leads term 2");
+        n1.receive(new Message.AppendReply(2, "n3", true, 6, 0, 0, 0)); // n3 holds the no-op at 6
+        loop.drain();
+        Check.equal(6L, n1.status().commitIndex(), "the no-op commits with n3");
+
+        java.util.function.LongSupplier snapshotsToN2 = () -> out.stream()
+                .filter(e -> e.getKey().equals("n2") && e.getValue() instanceof Message.InstallSnapshot).count();
+        out.clear();
+        n1.receive(new Message.AppendReply(2, "n2", false, 0, 1, 0, 0)); // n2's log is empty
+        loop.drain();
+        Check.equal(1L, snapshotsToN2.getAsLong(), "n2 is sent the snapshot");
+        n1.receive(new Message.SnapshotReply(2, "n2", 6, 0));
+        loop.drain();
+
+        n1.propose(KvStateMachine.put(0, 0, "b", "2".getBytes())); // entries 7 and 8; what n2 is sent of them is lost
+        n1.propose(KvStateMachine.put(0, 0, "c", "3".getBytes()));
+        loop.drain();
+        n1.receive(new Message.AppendReply(2, "n3", true, 8, 0, 0, 0));
+        loop.drain();
+        Check.equal(8L, n1.status().commitIndex(), "the writes commit with n3");
+        Check.equal(8L, n1.status().snapshotIndex(), "n1 compacts past what n2 holds");
+
+        n1.receive(new Message.AppendReply(2, "n2", false, 0, 7, 0, 0)); // n2 still ends at 6
+        loop.drain();
+        Check.equal(2L, snapshotsToN2.getAsLong(), "n2, which answered the first snapshot, is not sent the second");
+        n1.stop();
+    }
+
+    /**
      * A batch stops before the entry that would take its commands past maxBatchBytes, but always carries at least one
      * entry, so a command larger than the whole budget is still sent, on its own. appendBatchesStayWithinTheByteBudget
      * covers the cap with 4 KiB values under a 32 KiB budget, where no single command is over it; with the "at least
