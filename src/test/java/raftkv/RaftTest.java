@@ -445,6 +445,101 @@ public class RaftTest {
         }
     }
 
+    /** A loop with a virtual clock: timers fire when {@link #advanceTo} reaches their due time, in due order. */
+    private static final class TimedLoop implements raftkv.core.EventLoop {
+        private record Timer(long due, long order, Runnable task) {}
+
+        final java.util.ArrayDeque<Runnable> tasks = new java.util.ArrayDeque<>();
+        final java.util.PriorityQueue<Timer> timers = new java.util.PriorityQueue<>(
+                java.util.Comparator.comparingLong(Timer::due).thenComparingLong(Timer::order));
+        long now, scheduled;
+
+        @Override public long nowMillis() { return now; }
+
+        @Override
+        public boolean execute(Runnable task) {
+            tasks.add(task);
+            return true;
+        }
+
+        @Override
+        public Cancellable schedule(Runnable task, long delayMs) {
+            Timer t = new Timer(now + delayMs, scheduled++, task);
+            timers.add(t);
+            return () -> timers.remove(t);
+        }
+
+        @Override
+        public Cancellable scheduleAtFixedRate(Runnable task, long initialDelayMs, long periodMs) {
+            return schedule(task, initialDelayMs);
+        }
+
+        @Override public void shutdown() { tasks.clear(); timers.clear(); }
+
+        @Override public boolean inLoop() { return true; }
+
+        void drain() {
+            for (Runnable t; (t = tasks.poll()) != null; ) t.run();
+        }
+
+        long nextDue() {
+            return timers.isEmpty() ? Long.MAX_VALUE : timers.peek().due();
+        }
+
+        void advanceTo(long time) {
+            drain();
+            while (!timers.isEmpty() && timers.peek().due() <= time) {
+                Timer t = timers.poll();
+                now = t.due();
+                t.task().run();
+                drain();
+            }
+            now = time;
+        }
+    }
+
+    /**
+     * A vote granted restarts the voter's election timer (Figure 2: a follower times out only if it neither hears
+     * from a leader nor grants a vote). The candidate it voted for needs a round trip to win and to send its first
+     * heartbeat; a voter whose old timer fires meanwhile starts a PreVote of its own, and once the new leader's
+     * heartbeat is late by a little it runs an election against the node it has just elected. Nothing covered the
+     * restart: with it removed every test and the simulator seeds in make test still passed, while here n1 probed for
+     * an election of its own at the moment its old timer was due, one millisecond after voting for n2. The vote is asked
+     * in n1's own term, as when n1 heard of the term before the request arrived; a higher term would make n1 step down,
+     * and stepping down restarts the timer on its own.
+     */
+    @Test
+    public void grantingAVoteRestartsTheElectionTimer() {
+        TimedLoop loop = new TimedLoop();
+        List<Message> sent = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(2, null); // the candidate's term: no step down, which restarts the timer by itself
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, new KvStateMachine(), RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { sent.add(m); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+        long due = loop.nextDue(); // n1's election timer, the only timer a follower has
+        loop.advanceTo(due - 1);
+        Check.isTrue(sent.isEmpty(), "n1 sent something before its election timeout");
+
+        n1.receive(new Message.RequestVote(2, "n2", 0, 0, false, 0));
+        loop.drain();
+        Check.isTrue(sent.size() == 1 && sent.get(0) instanceof Message.VoteReply vr && vr.granted(), "n1 votes for n2");
+        Check.equal("n2", storage.votedFor(), "n1's vote is recorded");
+
+        loop.advanceTo(due);
+        Check.isTrue(sent.stream().noneMatch(m -> m instanceof Message.RequestVote),
+                "n1 probed for an election of its own right after voting for n2");
+        loop.advanceTo(due - 1 + RaftConfig.fast().electionMaxMs());
+        Check.isTrue(sent.stream().anyMatch(m -> m instanceof Message.RequestVote rv && rv.preVote()),
+                "with no leader heard from, n1 times out in the end");
+        n1.stop();
+    }
+
     /**
      * A node that has sent PreVote probes and then votes for another candidate in a higher term must drop its own
      * PreVote. It used to keep counting grants for the probe it had sent before stepping down, so one late grant
