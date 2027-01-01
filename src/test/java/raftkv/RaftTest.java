@@ -816,6 +816,58 @@ public class RaftTest {
     }
 
     /**
+     * A snapshot that reaches a follower after the entries past it (the network reorders, and a leader that sent an
+     * image can go on to send what follows it) keeps those entries, when the follower's entry at the snapshot's last
+     * index has its term (section 7). The follower has already acknowledged them, so its leader may have counted them
+     * towards committing; dropping them loses entries a majority was counted as holding, and the leader, which never
+     * moves a follower back past what it acknowledged, keeps probing after an entry the follower no longer has.
+     * Nothing covered keeping the suffix: with the storage discarding the whole log instead, every test and the
+     * simulator seeds in make test still passed, while here n1 went from eight entries to five.
+     */
+    @Test
+    public void aLateSnapshotKeepsTheEntriesAfterItThatAgreeWithIt() {
+        ManualLoop loop = new ManualLoop();
+        List<Map.Entry<String, Message>> out = new java.util.ArrayList<>();
+        raftkv.storage.MemoryStorage storage = new raftkv.storage.MemoryStorage();
+        storage.setTermAndVote(2, null);
+        KvStateMachine sm = new KvStateMachine();
+        RaftNode n1 = new RaftNode("n1", List.of("n2", "n3"), storage, sm, RaftConfig.fast(),
+                raftkv.core.Listener.NONE, (id, inbound) -> new Transport() {
+                    @Override public void send(String to, Message m) { out.add(Map.entry(to, m)); }
+
+                    @Override public void close() {}
+                }, loop, new java.util.Random(1));
+        n1.start();
+        loop.drain();
+
+        List<raftkv.core.LogEntry> log = new java.util.ArrayList<>();
+        KvStateMachine image = new KvStateMachine();
+        for (int i = 1; i <= 8; i++) {
+            byte[] put = KvStateMachine.put(0, 0, "k" + i, ("v" + i).getBytes());
+            log.add(new raftkv.core.LogEntry(2, put));
+            if (i <= 5) image.apply(i, 2, put);
+        }
+        n1.receive(new Message.AppendEntries(2, "n2", 0, 0, log, 3, 7));
+        loop.drain();
+        Message.AppendReply ack = (Message.AppendReply) out.get(out.size() - 1).getValue();
+        Check.isTrue(ack.success() && ack.matchIndex() == 8, "n1 acknowledges all eight entries");
+
+        n1.receive(new Message.InstallSnapshot(2, "n2", 5, 2, image.snapshot(), 6)); // sent before the entries
+        loop.drain();
+        Check.equal(5L, n1.status().snapshotIndex(), "n1 installs the snapshot");
+        Check.equal(8L, n1.status().lastLogIndex(), "the late snapshot dropped entries n1 had acknowledged");
+
+        out.clear();
+        n1.receive(new Message.AppendEntries(2, "n2", 8, 2, List.of(), 8, 8)); // the leader carries on after 8
+        loop.drain();
+        Message.AppendReply reply = (Message.AppendReply) out.get(out.size() - 1).getValue();
+        Check.isTrue(reply.success() && reply.matchIndex() == 8, "n1 refused a heartbeat after the entries it acknowledged");
+        Check.equal(8L, n1.status().lastApplied(), "n1 applies up to the leader's commit");
+        Check.equal("v8", new String(sm.get("k8")), "the entry after the snapshot reaches the state machine");
+        n1.stop();
+    }
+
+    /**
      * A follower that needs the snapshot is sent it once, not again on every heartbeat or refusal while that one is on
      * its way: an image can be tens of megabytes, and the follower would install each copy from scratch. Nothing covered
      * the throttle: with it removed, every test and the simulator seeds in make test still passed, while here the
