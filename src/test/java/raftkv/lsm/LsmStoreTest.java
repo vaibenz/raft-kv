@@ -304,6 +304,43 @@ public class LsmStoreTest {
         Check.isTrue(Arrays.equals(b("y299"), reopened.get(b("new0299"))), "restored data is durable");
         reopened.close();
     }
+
+    /**
+     * A follower installs a snapshot with writes it applied since its last flush still in the memtable, and the image
+     * replaces them too: they are older than the image. Kept, an unflushed put shadowed the image's value of the same
+     * key, a key the image does not hold came back, and an unflushed delete hid a key the image holds, on every read
+     * until the next flush wrote them out over the restored tables for good.
+     */
+    @Test
+    public void restoreDropsWritesStillInTheMemtable() throws IOException {
+        Path dir = Files.createTempDirectory("lsm");
+        LsmStore store = LsmStore.open(new RealDisk(dir), LsmStore.Options.defaults());
+        store.put(b("kept"), b("flushed"));
+        store.put(b("deleted"), b("flushed"));
+        store.setApplied(5, 1);
+        store.flush();
+        store.put(b("kept"), b("unflushed")); // applied after the flush, not yet durable
+        store.put(b("stray"), b("unflushed"));
+        store.delete(b("deleted"));
+        store.setApplied(8, 1);
+        List<Entry> image = List.of(new Entry(b("deleted"), b("image")), new Entry(b("kept"), b("image")));
+        store.restore(image, 100, 2);
+        Check.equal("image", s(store.get(b("kept"))), "the image's value, not the unflushed one");
+        Check.equal("image", s(store.get(b("deleted"))), "a key the image holds, deleted only in the memtable");
+        Check.equal(null, s(store.get(b("stray"))), "a key only the memtable held");
+        Check.equal(2, store.liveEntries().size(), "only the image is live");
+        store.put(b("after"), b("x"));
+        store.setApplied(101, 2);
+        store.flush(); // the next flush must not write the old memtable out over the image
+        store.close();
+        LsmStore reopened = LsmStore.open(new RealDisk(dir), LsmStore.Options.defaults());
+        Check.equal("image", s(reopened.get(b("kept"))), "the image's value after a flush and reopen");
+        Check.equal("image", s(reopened.get(b("deleted"))), "the image's key after a flush and reopen");
+        Check.equal(null, s(reopened.get(b("stray"))), "no stray key after a flush and reopen");
+        Check.equal(3, reopened.liveEntries().size(), "the image and the one later write");
+        reopened.close();
+    }
+
     /** A store in a fresh directory with the keys prefix000 to prefix049, valued "v" + value, flushed as its table 1. */
     private static Path oneTable(String prefix, String value) throws IOException {
         Path dir = Files.createTempDirectory("lsm");
