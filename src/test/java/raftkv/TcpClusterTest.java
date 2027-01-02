@@ -447,6 +447,53 @@ public class TcpClusterTest {
     }
 
     /**
+     * A leader whose followers are gone stays leader, since nothing deposes it, but can never confirm a read. The GET
+     * must be answered 503 once its wait is over, not hang, and the read it queued must be given up on: KvServer
+     * cancels it, and the leader drops a cancelled read. Left queued, every client retry through the outage added one
+     * more read to the leader's list, each one scanned on every heartbeat reply until the followers came back.
+     */
+    @Test
+    public void aLeaderThatLostItsFollowersTimesOutAReadAndDropsIt() throws Exception {
+        Map<String, NodeAddress> cluster = new LinkedHashMap<>();
+        for (String id : new String[] {"n1", "n2", "n3"}) cluster.put(id, new NodeAddress("127.0.0.1", freePort(), freePort()));
+        Path base = Files.createTempDirectory("raftkv-lostquorum");
+        Map<String, KvServer> servers = new HashMap<>();
+        try {
+            for (String id : cluster.keySet()) {
+                KvServer s = new KvServer(id, cluster, base.resolve(id), RaftConfig.defaults(), "memory");
+                servers.put(id, s);
+                s.start();
+            }
+            Check.eventually(() -> servers.values().stream()
+                    .anyMatch(s -> s.node().status().role() == RaftNode.Role.LEADER), 5000, "leader elected");
+            KvServer leader = servers.values().stream().filter(s -> s.node().status().role() == RaftNode.Role.LEADER)
+                    .findFirst().orElseThrow();
+            int port = cluster.get(leader.node().id()).httpPort();
+            Check.equal(200, call("PUT", port, "/kv/k", "v").statusCode(), "write with the followers up");
+            for (KvServer s : servers.values()) if (s != leader) s.close();
+
+            long start = System.nanoTime();
+            HttpResponse<String> r = call("GET", port, "/kv/k", null);
+            long tookMs = (System.nanoTime() - start) / 1_000_000;
+            Check.equal(503, r.statusCode(), "read on a leader that cannot reach a majority: " + r.body());
+            Check.isTrue(r.body().contains("timed out"), "says it timed out: " + r.body());
+            Check.isTrue(tookMs >= 2500 && tookMs < 6000, "answered when its wait was over, after " + tookMs + " ms");
+            Check.equal(RaftNode.Role.LEADER, leader.node().status().role(), "still leader, with nobody to depose it");
+
+            // The node runs tasks in order: once a write proposed after a new read is in its log, that read has been
+            // queued, and the queue has been swept of reads whose callers gave up.
+            var live = leader.node().readBarrier();
+            long logged = leader.node().status().lastLogIndex();
+            leader.node().propose(raftkv.kv.KvStateMachine.put(0, 0, "never", "committed".getBytes()));
+            Check.eventually(() -> leader.node().status().lastLogIndex() > logged, 1000, "write after the read appended");
+            Check.equal(1, leader.node().status().pendingReads(), "only the live read is queued, not the one answered 503");
+            live.cancel(false);
+        } finally {
+            servers.values().forEach(KvServer::close);
+        }
+    }
+
+    /**
      * A node whose storage fails stops itself (fail stop), but its HTTP port stays open. It used to go on answering
      * /status 200 with the role it last had, LEADER here, next to the real leader, and every request 503 "no leader
      * elected yet" with Retry-After: 1, so a client pointed at it retried forever. Here the raft directory goes away
